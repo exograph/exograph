@@ -16,13 +16,13 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.3.2",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "^6.2.1",
-    "autoprefixer": "^10.5.2",
+    "autoprefixer": "^10.7.1",
     "oxlint": "^1.72.0",
-    "postcss": "^8.5.16",
+    "postcss": "^8.5.34",
     "tailwindcss": "^4.2.4",
     "typescript": "^6.0.3",
     "vite": "^8.3.5",
