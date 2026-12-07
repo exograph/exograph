@@ -15,10 +15,10 @@
     "watch": "concurrently \"tsc --watch --p ./tsconfig.json\" \"postcss \"src/**/*.css\" --base src --dir dist/ --watch\""
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^4.0.111",
-    "@ai-sdk/google": "^4.0.128",
-    "@ai-sdk/mcp": "^2.0.106",
-    "@ai-sdk/openai": "^4.0.125",
+    "@ai-sdk/anthropic": "^4.0.113",
+    "@ai-sdk/google": "^4.0.130",
+    "@ai-sdk/mcp": "^2.0.109",
+    "@ai-sdk/openai": "^4.0.128",
     "@assistant-ui/react": "^0.15.38",
     "@assistant-ui/react-markdown": "^0.14.26",
     "@auth0/auth0-react": "^2.30.0",
@@ -29,7 +29,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@monaco-editor/react": "^4.7.0",
     "@tailwindcss/typography": "^0.5.20",
-    "ai": "^7.0.184",
+    "ai": "^7.0.188",
     "graphiql": "5.4.0",
     "graphql": "^17.0.2",
     "jose": "6.2.13",
