@@ -5,10 +5,7 @@ use async_trait::async_trait;
 use async_stream::try_stream;
 use bytes::Bytes;
 
-use crate::{
-    error::McpRouterError, protocol_version::ProtocolVersion, tool::Tool,
-    tools_creator::create_tools,
-};
+use crate::{protocol_version::ProtocolVersion, tool::Tool, tools_creator::create_tools};
 
 use common::{
     context::RequestContext,
@@ -70,29 +67,17 @@ impl McpRouter {
         request: JsonRpcRequest,
         _request_context: &RequestContext<'_>,
     ) -> Result<Option<SubsystemRpcResponse>, SubsystemRpcError> {
-        let client_protocol_version: Result<ProtocolVersion, McpRouterError> = request
+        let client_protocol_version = request
             .params
             .as_ref()
-            .and_then(|params| {
-                params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .map(|s| ProtocolVersion::try_from(s))
-            })
-            .unwrap_or(Ok(ProtocolVersion::V2025_06_18));
+            .and_then(|params| params.get("protocolVersion"))
+            .and_then(|v| v.as_str());
 
-        // The [spec](https://modelcontextprotocol.io/specification/2025-03-26/basic/lifecycle#version-negotiation)
+        // The [spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle#version-negotiation)
         // requires that if we support the client's version, we return that to be the server's version.
-        //
-        // We support every version listed in `ProtocolVersion`, so return the client's version
-        // if it is valid.
-        let server_protocol_version = match client_protocol_version {
-            Ok(version) => version,
-            Err(e) => {
-                tracing::error!("Error parsing client protocol version: {:?}", e);
-                return Err(SubsystemRpcError::Other(Box::new(e)));
-            }
-        };
+        // Otherwise, we return another version we support (the latest) and let the client decide
+        // whether to continue (instead of failing the initialization).
+        let server_protocol_version = ProtocolVersion::negotiate(client_protocol_version);
 
         let response = SubsystemRpcResponse {
             response: QueryResponse {
@@ -390,5 +375,102 @@ impl<'a> Router<RequestContext<'a>> for McpRouter {
             headers,
             status_code,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use common::{context::RequestContext, http::RequestPayload, router::PlainRequestPayload};
+    use exo_env::MapEnvironment;
+    use serde_json::Value;
+
+    use super::*;
+
+    struct Head;
+
+    impl RequestHead for Head {
+        fn get_headers(&self, _key: &str) -> Vec<String> {
+            vec![]
+        }
+
+        fn get_ip(&self) -> Option<std::net::IpAddr> {
+            None
+        }
+
+        fn get_path(&self) -> String {
+            "/mcp".to_string()
+        }
+
+        fn get_query(&self) -> Value {
+            Value::Null
+        }
+
+        fn get_method(&self) -> Method {
+            Method::POST
+        }
+    }
+
+    struct Payload(Mutex<Value>);
+
+    impl RequestPayload for Payload {
+        fn get_head(&self) -> &(dyn RequestHead + Send + Sync) {
+            &Head
+        }
+
+        fn take_body(&self) -> Value {
+            std::mem::replace(&mut *self.0.lock().unwrap(), Value::Null)
+        }
+    }
+
+    struct NoRouter;
+
+    #[async_trait]
+    impl<'a> Router<PlainRequestPayload<'a>> for NoRouter {
+        async fn route(
+            &self,
+            _request_context: &PlainRequestPayload<'a>,
+        ) -> Option<ResponsePayload> {
+            None
+        }
+    }
+
+    async fn initialize(protocol_version: &str) -> (StatusCode, Value) {
+        let router = McpRouter {
+            api_path_prefix: "/mcp".to_string(),
+            tools: vec![],
+        };
+        let payload = Payload(Mutex::new(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }
+        })));
+        let env = MapEnvironment::default();
+        let context = RequestContext::new(&payload, vec![], &NoRouter, &None, &env);
+
+        let response = router.route(&context).await.unwrap();
+        let body = response.body.to_string().await.unwrap();
+        (response.status_code, serde_json::from_str(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn initialize_echoes_a_supported_version() {
+        let (status, body) = initialize("2025-03-26").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    #[tokio::test]
+    async fn initialize_answers_a_newer_client_with_the_latest_supported_version() {
+        let (status, body) = initialize("2025-11-25").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
+        assert!(body.get("error").is_none());
     }
 }

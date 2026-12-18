@@ -24,6 +24,8 @@ graphql-router = { path = "../graphql-router" }
 introspection-util = { path = "../introspection-util" }
 
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
 [lib]
 doctest = false
-test = false

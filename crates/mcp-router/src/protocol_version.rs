@@ -9,6 +9,23 @@ pub enum ProtocolVersion {
     V2025_06_18,
 }
 
+impl ProtocolVersion {
+    /// The latest version this server implements.
+    pub const LATEST: Self = Self::V2025_06_18;
+
+    /// Pick the version to answer an `initialize` request with.
+    ///
+    /// Per the [spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle#version-negotiation),
+    /// the server responds with the client's version if it supports it. Otherwise (for example,
+    /// when the client is newer than this server), it responds with another version it supports,
+    /// preferably its latest, and lets the client decide whether to continue.
+    pub fn negotiate(requested: Option<&str>) -> Self {
+        requested
+            .and_then(|requested| Self::try_from(requested).ok())
+            .unwrap_or(Self::LATEST)
+    }
+}
+
 impl Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
