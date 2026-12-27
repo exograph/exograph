@@ -16,7 +16,7 @@ async-trait.workspace = true
 async-recursion.workspace = true
 anyhow = { workspace = true, features = ["backtrace"] }
 heck.workspace = true
-notify-debouncer-full = "0.7.0"
+notify-debouncer-full = "0.8.0"
 clap.workspace = true
 futures.workspace = true
 rand.workspace = true
