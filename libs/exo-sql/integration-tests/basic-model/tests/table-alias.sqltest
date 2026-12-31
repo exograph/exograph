@@ -1,0 +1,9 @@
+[query]
+statement = "select c.id, json_object(c.venue_id.name) as venue from concerts as c where c.venue_id.name = $1 order by c.id"
+params = ["Madison Square Garden"]
+
+[expect]
+result = [
+  { id = 1, venue = { name = "Madison Square Garden" } },
+  { id = 3, venue = { name = "Madison Square Garden" } },
+]
