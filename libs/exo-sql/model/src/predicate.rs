@@ -7,11 +7,12 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use exo_sql_core::operation::{
-    CaseSensitivity, DatabaseExtension, ParamEquality, PredicateExtensionPaths,
+use exo_sql_core::{
+    ColumnId,
+    operation::{CaseSensitivity, DatabaseExtension, ParamEquality, PredicateExtensionPaths},
 };
 
-use crate::column_path::ColumnPath;
+use crate::column_path::{ColumnPath, PhysicalColumnPath};
 
 /// A predicate over `ColumnPath`s, so that resolvers don't have to deal with low-level concepts
 /// such as joins and subselects. These are handled by the `transformer::*_transformer` modules,
@@ -134,38 +135,62 @@ impl<Ext: DatabaseExtension> std::ops::Not for AbstractPredicate<Ext> {
 
 /// Extension methods for `AbstractPredicate`
 pub trait AbstractPredicateExt<Ext: DatabaseExtension> {
-    /// Compute the set of column paths that are referenced by this predicate.
-    fn column_paths(&self) -> Vec<&ColumnPath<Ext>>;
+    /// Physical paths to join, including those in predicates used as operands.
+    fn column_paths(&self) -> Vec<&PhysicalColumnPath>;
+
+    /// Columns of the current row needed to evaluate the predicate.
+    fn row_columns(&self) -> Vec<ColumnId>;
 }
 
 impl<Ext: DatabaseExtension> AbstractPredicateExt<Ext> for AbstractPredicate<Ext> {
-    fn column_paths(&self) -> Vec<&ColumnPath<Ext>> {
-        match self {
-            AbstractPredicate::True | AbstractPredicate::False => vec![],
-            AbstractPredicate::Eq(l, r)
-            | AbstractPredicate::Neq(l, r)
-            | AbstractPredicate::Lt(l, r)
-            | AbstractPredicate::Lte(l, r)
-            | AbstractPredicate::Gt(l, r)
-            | AbstractPredicate::Gte(l, r)
-            | AbstractPredicate::In(l, r)
-            | AbstractPredicate::StringLike(l, r, _)
-            | AbstractPredicate::StringStartsWith(l, r)
-            | AbstractPredicate::StringEndsWith(l, r)
-            | AbstractPredicate::JsonContains(l, r)
-            | AbstractPredicate::JsonContainedBy(l, r)
-            | AbstractPredicate::JsonMatchKey(l, r)
-            | AbstractPredicate::JsonMatchAnyKey(l, r)
-            | AbstractPredicate::JsonMatchAllKeys(l, r) => vec![l, r],
+    fn column_paths(&self) -> Vec<&PhysicalColumnPath> {
+        let mut paths = vec![];
+        collect_column_paths(self, &mut paths);
+        paths
+    }
 
-            AbstractPredicate::Extension(ext) => ext.column_paths(),
+    fn row_columns(&self) -> Vec<ColumnId> {
+        self.column_paths()
+            .into_iter()
+            .flat_map(|path| path.split_head().0.self_column_ids())
+            .collect()
+    }
+}
 
-            AbstractPredicate::And(l, r) | AbstractPredicate::Or(l, r) => {
-                let mut result = l.column_paths();
-                result.extend(r.column_paths());
-                result
-            }
-            AbstractPredicate::Not(p) => p.column_paths(),
+fn collect_column_paths<'a, Ext: DatabaseExtension>(
+    predicate: &'a AbstractPredicate<Ext>,
+    paths: &mut Vec<&'a PhysicalColumnPath>,
+) {
+    let mut operand = |operand: &'a ColumnPath<Ext>| match operand {
+        ColumnPath::Physical(path) => paths.push(path),
+        ColumnPath::Predicate(predicate) => collect_column_paths(predicate, paths),
+        ColumnPath::Param(_) | ColumnPath::Null => {}
+    };
+    match predicate {
+        AbstractPredicate::True | AbstractPredicate::False => {}
+        AbstractPredicate::Eq(l, r)
+        | AbstractPredicate::Neq(l, r)
+        | AbstractPredicate::Lt(l, r)
+        | AbstractPredicate::Lte(l, r)
+        | AbstractPredicate::Gt(l, r)
+        | AbstractPredicate::Gte(l, r)
+        | AbstractPredicate::In(l, r)
+        | AbstractPredicate::StringLike(l, r, _)
+        | AbstractPredicate::StringStartsWith(l, r)
+        | AbstractPredicate::StringEndsWith(l, r)
+        | AbstractPredicate::JsonContains(l, r)
+        | AbstractPredicate::JsonContainedBy(l, r)
+        | AbstractPredicate::JsonMatchKey(l, r)
+        | AbstractPredicate::JsonMatchAnyKey(l, r)
+        | AbstractPredicate::JsonMatchAllKeys(l, r) => {
+            operand(l);
+            operand(r);
         }
+        AbstractPredicate::Extension(ext) => ext.column_paths().into_iter().for_each(operand),
+        AbstractPredicate::And(l, r) | AbstractPredicate::Or(l, r) => {
+            collect_column_paths(l, paths);
+            collect_column_paths(r, paths);
+        }
+        AbstractPredicate::Not(p) => collect_column_paths(p, paths),
     }
 }
