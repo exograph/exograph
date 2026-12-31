@@ -130,3 +130,28 @@ pub enum RelationId {
     ManyToOne(ManyToOneId),
     OneToMany(OneToManyId),
 }
+
+impl RelationId {
+    /// The column pairs that link a row of the self table (`self_column_id`) to its related rows
+    /// in the linked table (`foreign_column_id`).
+    pub fn column_pairs(&self, database: &Database) -> Vec<RelationColumnPair> {
+        match self {
+            RelationId::ManyToOne(id) => id.deref(database).column_pairs,
+            RelationId::OneToMany(id) => id.deref(database).column_pairs,
+        }
+    }
+
+    pub fn self_table_id(&self, database: &Database) -> TableId {
+        match self {
+            RelationId::ManyToOne(id) => id.deref(database).self_table_id,
+            RelationId::OneToMany(id) => id.deref(database).self_table_id,
+        }
+    }
+
+    pub fn linked_table_id(&self, database: &Database) -> TableId {
+        match self {
+            RelationId::ManyToOne(id) => id.deref(database).linked_table_id,
+            RelationId::OneToMany(id) => id.deref(database).linked_table_id,
+        }
+    }
+}

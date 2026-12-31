@@ -1,14 +1,16 @@
 use exo_sql_pg::{
     AbstractPredicate, AbstractSelect, AliasedSelectionElement, ColumnPath, ColumnPathLink,
-    Database, Limit, Offset, Ordering, PgExtension, PhysicalColumnPath, SQLParamContainer,
-    Selection, SelectionCardinality, SelectionElement,
+    Database, Limit, Offset, Ordering, PgExtension, PhysicalColumnPath, RelationColumnPair,
+    SQLParamContainer, Selection, SelectionCardinality, SelectionElement,
 };
 
 use sqlparser::ast::{self, Expr, OrderByKind, SelectItem, SetExpr, Statement, Value};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
-use crate::column_path_resolver::{Scope, resolve_column_path, resolve_relation};
+use crate::column_path_resolver::{
+    Scope, resolve_column_id, resolve_column_path, resolve_relation,
+};
 
 /// Parse an abstract SQL statement into an AbstractSelect<PgExtension>.
 ///
@@ -159,13 +161,13 @@ fn is_json_function(expr: &Expr) -> bool {
     })
 }
 
-/// Resolve an identifier expression to a (name, PhysicalColumnPath).
+/// Resolve an identifier to its name, scope depth and physical path.
 /// Works for both `CompoundIdentifier` (table.column) and plain `Identifier`.
 fn resolve_expr_to_physical_path(
     expr: &Expr,
     scopes: &[Scope],
     database: &Database,
-) -> Result<(String, PhysicalColumnPath), String> {
+) -> Result<(String, usize, PhysicalColumnPath), String> {
     let segments = match expr {
         Expr::CompoundIdentifier(parts) => {
             parts.iter().map(|p| p.value.clone()).collect::<Vec<_>>()
@@ -173,13 +175,13 @@ fn resolve_expr_to_physical_path(
         Expr::Identifier(ident) => vec![ident.value.clone()],
         other => return Err(format!("Unsupported column reference: {other}")),
     };
-    let (_, path) = resolve_column_path(scopes, &segments, database)?;
+    let (depth, path) = resolve_column_path(scopes, &segments, database)?;
     let alias = if segments.len() == 1 {
         segments[0].clone()
     } else {
         segments[1..].join(".")
     };
-    Ok((alias, path))
+    Ok((alias, depth, path))
 }
 
 fn parse_selection_expr(
@@ -198,7 +200,7 @@ fn parse_selection_expr(
             other => Err(format!("Unsupported literal in SELECT: {other}")),
         },
         _ => {
-            let (alias, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
+            let (alias, _, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
             Ok((alias, SelectionElement::Physical(path.leaf_column())))
         }
     }
@@ -349,7 +351,133 @@ fn parse_predicate(
             Ok(AbstractPredicate::Not(Box::new(inner)))
         }
         Expr::Nested(inner) => parse_predicate(inner, scopes, params, database),
+        Expr::Exists { subquery, negated } => {
+            let some = parse_exists(subquery, scopes, params, database)?;
+            Ok(if *negated {
+                AbstractPredicate::Not(Box::new(some))
+            } else {
+                some
+            })
+        }
         other => Err(format!("Unsupported predicate expression: {other}")),
+    }
+}
+
+/// Parse `EXISTS (SELECT ... FROM related [AS alias] WHERE <correlation> AND <body>)` as a
+/// `Some`. The correlation equates the related row's columns with the enclosing row's columns
+/// (`related.venue_id = venues.id`), which identifies the relation; the rest is the body.
+fn parse_exists(
+    subquery: &ast::Query,
+    scopes: &[Scope],
+    params: &[serde_json::Value],
+    database: &Database,
+) -> Result<AbstractPredicate<PgExtension>, String> {
+    let select = match subquery.body.as_ref() {
+        SetExpr::Select(select) => select,
+        other => return Err(format!("Expected SELECT in EXISTS, got: {other}")),
+    };
+
+    if !matches!(select.from.as_slice(), [table] if table.joins.is_empty()) {
+        return Err("EXISTS needs a FROM with one table".to_string());
+    }
+    let related = resolve_scope(&select.from, database)?;
+    let row_scope = scopes.last().ok_or("EXISTS needs an enclosing row")?;
+
+    let mut conjuncts = vec![];
+    if let Some(selection) = &select.selection {
+        split_conjuncts(selection, &mut conjuncts);
+    }
+
+    // The correlation's column pairs: (the enclosing row's column, the related row's column)
+    let column_name = |expr: &Expr, scope_name: &str| -> Option<String> {
+        match expr {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 && parts[0].value == scope_name => {
+                Some(parts[1].value.clone())
+            }
+            _ => None,
+        }
+    };
+    let mut correlation = vec![];
+    let mut body_conjuncts = vec![];
+    for conjunct in conjuncts {
+        let pair = match conjunct {
+            Expr::BinaryOp {
+                left,
+                op: ast::BinaryOperator::Eq,
+                right,
+            } => match (
+                column_name(left, &row_scope.name),
+                column_name(right, &related.name),
+                column_name(left, &related.name),
+                column_name(right, &row_scope.name),
+            ) {
+                (Some(row_column), Some(related_column), _, _)
+                | (_, _, Some(related_column), Some(row_column)) => {
+                    Some((row_column, related_column))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match pair {
+            Some((row, column)) if row_scope.name != related.name => correlation.push((
+                RelationColumnPair {
+                    self_column_id: resolve_column_id(row_scope.table_id, &row, database)?,
+                    foreign_column_id: resolve_column_id(related.table_id, &column, database)?,
+                },
+                conjunct,
+            )),
+            _ => body_conjuncts.push(conjunct),
+        }
+    }
+
+    let equalities = correlation
+        .iter()
+        .map(|(pair, _)| *pair)
+        .collect::<Vec<_>>();
+    let relation = resolve_relation(&equalities, database).map_err(|error| {
+        format!(
+            "EXISTS from '{}' to '{}': {error}",
+            row_scope.name, related.name
+        )
+    })?;
+    let keys = relation.column_pairs(database);
+    for (pair, conjunct) in correlation {
+        if !keys.contains(&pair) {
+            body_conjuncts.push(conjunct);
+        }
+    }
+
+    let mut body_scopes = scopes.to_vec();
+    body_scopes.push(related);
+    let body = body_conjuncts
+        .into_iter()
+        .map(|conjunct| parse_predicate(conjunct, &body_scopes, params, database))
+        .try_fold(AbstractPredicate::True, |acc, conjunct| {
+            conjunct.map(|conjunct| match acc {
+                AbstractPredicate::True => conjunct,
+                acc => AbstractPredicate::And(Box::new(acc), Box::new(conjunct)),
+            })
+        })?;
+
+    Ok(AbstractPredicate::Some {
+        relation,
+        body: Box::new(body),
+    })
+}
+
+fn split_conjuncts<'a>(expr: &'a Expr, conjuncts: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: ast::BinaryOperator::And,
+            right,
+        } => {
+            split_conjuncts(left, conjuncts);
+            split_conjuncts(right, conjuncts);
+        }
+        Expr::Nested(inner) => split_conjuncts(inner, conjuncts),
+        other => conjuncts.push(other),
     }
 }
 
@@ -361,8 +489,12 @@ fn parse_column_path_expr(
 ) -> Result<ColumnPath<PgExtension>, String> {
     match expr {
         Expr::CompoundIdentifier(_) | Expr::Identifier(_) => {
-            let (_, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
-            Ok(ColumnPath::Physical(path))
+            let (_, depth, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
+            Ok(if depth == 0 {
+                ColumnPath::Physical(path)
+            } else {
+                ColumnPath::Outer { depth, path }
+            })
         }
         Expr::Value(ast::ValueWithSpan { value, .. }) => match value {
             Value::Number(n, _) => parse_number_param(n),
@@ -453,7 +585,7 @@ fn parse_order_by(
     let mut elements = Vec::new();
 
     for expr in order_by_exprs {
-        let (_, physical_path) = resolve_expr_to_physical_path(&expr.expr, scopes, database)?;
+        let (_, _, physical_path) = resolve_expr_to_physical_path(&expr.expr, scopes, database)?;
 
         let ordering = match &expr.options.sort {
             Some(ast::OrderBySort::Asc) | None => Ordering::Asc,

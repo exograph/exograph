@@ -1,0 +1,11 @@
+# Docs whose team doesn't have alice: a negated Some through a many-to-one and a one-to-many relation
+[query]
+statement = "select docs.id, docs.name from docs where not exists (select teams.id from teams where teams.id = docs.team_id and exists (select members.id from members where members.team_id = teams.id and members.user_id = 1))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 2, name = "d2-for-team2" },
+  { id = 3, name = "d3-for-team3" },
+  { id = 4, name = "d4-for-no-team" },
+]

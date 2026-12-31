@@ -1,0 +1,9 @@
+[query]
+statement = "select venues.id, venues.name from venues where exists (select child.id from venues as child where child.parent_venue_id = venues.id and child.name <> venues.name)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "Hall" },
+  { id = 4, name = "Arena" },
+]

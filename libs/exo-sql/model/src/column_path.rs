@@ -27,7 +27,17 @@ pub use exo_sql_core::column_path::{ColumnPathLink, PhysicalColumnPath, Relation
 /// ```
 #[derive(Debug, PartialEq, Clone)]
 pub enum ColumnPath<Ext: DatabaseExtension> {
+    /// A path from the row the predicate is about. Inside the body of an
+    /// [`AbstractPredicate::Some`], that is the related row.
     Physical(PhysicalColumnPath),
+    /// A path from an enclosing row, inside the body of an [`AbstractPredicate::Some`]. A `depth`
+    /// of 1 is the row whose relation the innermost `Some` follows, 2 the row outside that, and
+    /// so on. For example, in `self.team.memberships.some(m => self.reviewTeam.active)`,
+    /// `self.reviewTeam.active` is an outer path of depth 2 (the membership's team is depth 1).
+    Outer {
+        depth: usize,
+        path: PhysicalColumnPath,
+    },
     Param(Ext::Param),
     Predicate(Box<AbstractPredicate<Ext>>),
     Null,

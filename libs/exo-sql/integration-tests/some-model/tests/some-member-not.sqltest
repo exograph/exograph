@@ -1,0 +1,10 @@
+# Teams with a member other than alice: a negation inside the body
+[query]
+statement = "select teams.id, teams.name from teams where exists (select members.id from members where members.team_id = teams.id and not (members.user_id = 1))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "team1" },
+  { id = 2, name = "team2" },
+]

@@ -8,7 +8,7 @@
 // by the Apache License, Version 2.0.
 
 use exo_sql_core::{
-    ColumnId,
+    ColumnId, Database, RelationId,
     operation::{CaseSensitivity, DatabaseExtension, ParamEquality, PredicateExtensionPaths},
 };
 
@@ -50,6 +50,17 @@ pub enum AbstractPredicate<Ext: DatabaseExtension> {
     Or(Box<AbstractPredicate<Ext>>, Box<AbstractPredicate<Ext>>),
     // Prefer AbstractPredicate::not(), which simplifies the clause
     Not(Box<AbstractPredicate<Ext>>),
+
+    /// True if some row related through `relation` satisfies `body` (`body` is true, not unknown),
+    /// otherwise false. Unlike a comparison, it is never unknown.
+    ///
+    /// The body's [`ColumnPath::Physical`] paths start from the related row, and its
+    /// [`ColumnPath::Outer`] paths from an enclosing row. A negation stays outside: `!Some(r, p)`
+    /// (no related row satisfies `p`) and `Some(r, !p)` (some related row fails `p`) differ.
+    Some {
+        relation: RelationId,
+        body: Box<AbstractPredicate<Ext>>,
+    },
 }
 
 impl<Ext: DatabaseExtension> AbstractPredicate<Ext> {
@@ -135,37 +146,77 @@ impl<Ext: DatabaseExtension> std::ops::Not for AbstractPredicate<Ext> {
 
 /// Extension methods for `AbstractPredicate`
 pub trait AbstractPredicateExt<Ext: DatabaseExtension> {
-    /// Physical paths to join, including those in predicates used as operands.
+    /// The paths from the predicate's row that a query over that row needs to join: the
+    /// [`ColumnPath::Physical`] paths outside any [`AbstractPredicate::Some`], including those in
+    /// a predicate used as a value. A `Some` reads its related rows itself, including any
+    /// [`ColumnPath::Outer`] path in its body that refers to the predicate's row.
     fn column_paths(&self) -> Vec<&PhysicalColumnPath>;
 
-    /// Columns of the current row needed to evaluate the predicate.
-    fn row_columns(&self) -> Vec<ColumnId>;
+    /// The columns of the predicate's row that it reads: the first column of each path from the
+    /// row (including outer paths in a `Some`'s body that refer to the row), and the columns
+    /// through which each `Some` outside any other `Some` finds its related rows.
+    fn row_columns(&self, database: &Database) -> Vec<ColumnId>;
 }
 
 impl<Ext: DatabaseExtension> AbstractPredicateExt<Ext> for AbstractPredicate<Ext> {
     fn column_paths(&self) -> Vec<&PhysicalColumnPath> {
         let mut paths = vec![];
-        collect_column_paths(self, &mut paths);
+        collect_column_paths(self, 0, false, &mut paths);
         paths
     }
 
-    fn row_columns(&self) -> Vec<ColumnId> {
-        self.column_paths()
+    fn row_columns(&self, database: &Database) -> Vec<ColumnId> {
+        let mut paths = vec![];
+        collect_column_paths(self, 0, true, &mut paths);
+        let path_columns = paths
             .into_iter()
-            .flat_map(|path| path.split_head().0.self_column_ids())
-            .collect()
+            .flat_map(|path| path.split_head().0.self_column_ids());
+
+        let mut relations = vec![];
+        collect_relations(self, &mut relations);
+        let relation_columns = relations.into_iter().flat_map(|relation| {
+            relation
+                .column_pairs(database)
+                .into_iter()
+                .map(|pair| pair.self_column_id)
+        });
+
+        path_columns.chain(relation_columns).collect()
     }
 }
 
+/// Collect the paths from the row that a predicate `depth` levels of `Some` below the row reads,
+/// including outer paths in a `Some`'s body if `include_outer`.
 fn collect_column_paths<'a, Ext: DatabaseExtension>(
     predicate: &'a AbstractPredicate<Ext>,
+    depth: usize,
+    include_outer: bool,
     paths: &mut Vec<&'a PhysicalColumnPath>,
 ) {
-    let mut operand = |operand: &'a ColumnPath<Ext>| match operand {
-        ColumnPath::Physical(path) => paths.push(path),
-        ColumnPath::Predicate(predicate) => collect_column_paths(predicate, paths),
-        ColumnPath::Param(_) | ColumnPath::Null => {}
-    };
+    fn collect_operand<'a, Ext: DatabaseExtension>(
+        operand: &'a ColumnPath<Ext>,
+        depth: usize,
+        include_outer: bool,
+        paths: &mut Vec<&'a PhysicalColumnPath>,
+    ) {
+        match operand {
+            ColumnPath::Physical(path) if depth == 0 => paths.push(path),
+            ColumnPath::Outer {
+                depth: outer_depth,
+                path,
+            } if *outer_depth == depth => paths.push(path),
+            ColumnPath::Predicate(predicate) => {
+                collect_column_paths(predicate, depth, include_outer, paths)
+            }
+            ColumnPath::Physical(_)
+            | ColumnPath::Outer { .. }
+            | ColumnPath::Param(_)
+            | ColumnPath::Null => {}
+        }
+    }
+
+    let mut operand = |operand| collect_operand(operand, depth, include_outer, paths);
+
     match predicate {
         AbstractPredicate::True | AbstractPredicate::False => {}
         AbstractPredicate::Eq(l, r)
@@ -188,9 +239,61 @@ fn collect_column_paths<'a, Ext: DatabaseExtension>(
         }
         AbstractPredicate::Extension(ext) => ext.column_paths().into_iter().for_each(operand),
         AbstractPredicate::And(l, r) | AbstractPredicate::Or(l, r) => {
-            collect_column_paths(l, paths);
-            collect_column_paths(r, paths);
+            collect_column_paths(l, depth, include_outer, paths);
+            collect_column_paths(r, depth, include_outer, paths);
         }
-        AbstractPredicate::Not(p) => collect_column_paths(p, paths),
+        AbstractPredicate::Not(p) => collect_column_paths(p, depth, include_outer, paths),
+        AbstractPredicate::Some { body, .. } => {
+            if include_outer {
+                collect_column_paths(body, depth + 1, include_outer, paths)
+            }
+        }
+    }
+}
+
+/// Collect the relations of the `Some`s that aren't inside another `Some`.
+fn collect_relations<Ext: DatabaseExtension>(
+    predicate: &AbstractPredicate<Ext>,
+    relations: &mut Vec<RelationId>,
+) {
+    fn collect_operand<Ext: DatabaseExtension>(
+        operand: &ColumnPath<Ext>,
+        relations: &mut Vec<RelationId>,
+    ) {
+        if let ColumnPath::Predicate(predicate) = operand {
+            collect_relations(predicate, relations)
+        }
+    }
+
+    match predicate {
+        AbstractPredicate::True | AbstractPredicate::False => {}
+        AbstractPredicate::Eq(l, r)
+        | AbstractPredicate::Neq(l, r)
+        | AbstractPredicate::Lt(l, r)
+        | AbstractPredicate::Lte(l, r)
+        | AbstractPredicate::Gt(l, r)
+        | AbstractPredicate::Gte(l, r)
+        | AbstractPredicate::In(l, r)
+        | AbstractPredicate::StringLike(l, r, _)
+        | AbstractPredicate::StringStartsWith(l, r)
+        | AbstractPredicate::StringEndsWith(l, r)
+        | AbstractPredicate::JsonContains(l, r)
+        | AbstractPredicate::JsonContainedBy(l, r)
+        | AbstractPredicate::JsonMatchKey(l, r)
+        | AbstractPredicate::JsonMatchAnyKey(l, r)
+        | AbstractPredicate::JsonMatchAllKeys(l, r) => {
+            collect_operand(l, relations);
+            collect_operand(r, relations);
+        }
+        AbstractPredicate::Extension(ext) => ext
+            .column_paths()
+            .into_iter()
+            .for_each(|operand| collect_operand(operand, relations)),
+        AbstractPredicate::And(l, r) | AbstractPredicate::Or(l, r) => {
+            collect_relations(l, relations);
+            collect_relations(r, relations);
+        }
+        AbstractPredicate::Not(p) => collect_relations(p, relations),
+        AbstractPredicate::Some { relation, .. } => relations.push(*relation),
     }
 }

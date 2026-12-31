@@ -1,0 +1,11 @@
+[query]
+statement = "select venues.id, venues.name from venues where not exists (select child.id from venues as child where child.parent_venue_id = venues.id and child.name = venues.name)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 2, name = "Hall" },
+  { id = 3, name = "Annex" },
+  { id = 4, name = "Arena" },
+  { id = 5, name = "Studio" },
+]

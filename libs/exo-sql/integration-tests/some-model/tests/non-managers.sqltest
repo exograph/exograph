@@ -1,0 +1,10 @@
+# Employees without a report
+[query]
+statement = "select employees.id, employees.name from employees where not exists (select reports.id from employees as reports where reports.manager_id = employees.id)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 3, name = "eng1" },
+  { id = 4, name = "eng2" },
+]

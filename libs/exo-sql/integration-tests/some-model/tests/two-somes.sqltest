@@ -1,0 +1,9 @@
+# Teams with alice and with bob: two related rows, not one row that is both
+[query]
+statement = "select teams.id, teams.name from teams where exists (select members.id from members where members.team_id = teams.id and members.user_id = 1) and exists (select members.id from members where members.team_id = teams.id and members.user_id = 2)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "team1" },
+]

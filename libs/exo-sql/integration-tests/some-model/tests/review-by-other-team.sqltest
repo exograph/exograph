@@ -1,0 +1,11 @@
+# Proposals reviewed by another team: the body refers to the enclosing proposal
+[query]
+statement = "select proposals.id, proposals.name from proposals where exists (select teams.id from teams where teams.id = proposals.review_team_id and teams.id <> proposals.team_id)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "p1-for-team1-review-team2" },
+  { id = 2, name = "p2-for-team1-review-team3" },
+  { id = 4, name = "p4-for-team2-review-team1" },
+]

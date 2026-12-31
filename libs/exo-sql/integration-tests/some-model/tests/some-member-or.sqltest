@@ -1,0 +1,10 @@
+# Teams with a member that is active or carol: true or unknown is true
+[query]
+statement = "select teams.id, teams.name from teams where exists (select members.id from members where members.team_id = teams.id and (members.active = true or members.user_id = 3))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "team1" },
+  { id = 2, name = "team2" },
+]

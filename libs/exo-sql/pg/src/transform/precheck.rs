@@ -17,7 +17,7 @@ pub fn add_precheck_queries(
     transformer: &impl SelectTransformer<PgExtension>,
     transaction_script: &mut TransactionScript,
 ) {
-    let precheck_queries = compute_precheck_queries(precheck_predicates).unwrap();
+    let precheck_queries = compute_precheck_queries(precheck_predicates, database).unwrap();
 
     for precheck_query in precheck_queries {
         let precheck_select = transformer.to_select(precheck_query, database);
@@ -27,9 +27,12 @@ pub fn add_precheck_queries(
 
 fn compute_precheck_queries(
     predicates: Vec<PgAbstractPredicate>,
+    database: &Database,
 ) -> Result<Vec<PgAbstractSelect>, DatabaseError> {
-    let precheck_queries: Result<Vec<_>, _> =
-        predicates.into_iter().map(compute_precheck_query).collect();
+    let precheck_queries: Result<Vec<_>, _> = predicates
+        .into_iter()
+        .map(|predicate| compute_precheck_query(predicate, database))
+        .collect();
 
     let precheck_queries = precheck_queries?;
 
@@ -38,13 +41,14 @@ fn compute_precheck_queries(
 
 fn compute_precheck_query(
     predicate: PgAbstractPredicate,
+    database: &Database,
 ) -> Result<Option<PgAbstractSelect>, DatabaseError> {
     if predicate == PgAbstractPredicate::True {
         return Ok(None);
     }
 
     let lead_table_ids: Vec<TableId> = predicate
-        .row_columns()
+        .row_columns(database)
         .iter()
         .map(|column_id| column_id.table_id)
         .collect();
@@ -109,9 +113,10 @@ pub(crate) fn compute_row_precheck_select(
         row: &[(ColumnId, Column)],
         database: &Database,
     ) -> Result<(), DatabaseError> {
-        // Each path reads its own column or a relation's key from the row.
+        // The columns of the row that the predicate reads (a path's own column, a relation's key,
+        // or the key through which a `Some` finds its related rows)
         predicate
-            .row_columns()
+            .row_columns(database)
             .into_iter()
             .try_for_each(|column_id| {
                 if column_id.table_id != table_id {

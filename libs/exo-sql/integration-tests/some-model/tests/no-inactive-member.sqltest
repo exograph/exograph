@@ -1,0 +1,10 @@
+# Teams without an inactive member: an unknown activity isn't inactive
+[query]
+statement = "select teams.id, teams.name from teams where not exists (select members.id from members where members.team_id = teams.id and members.active = false)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "team1" },
+  { id = 3, name = "team3" },
+]
