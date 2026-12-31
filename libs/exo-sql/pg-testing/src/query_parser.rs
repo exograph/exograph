@@ -1,15 +1,14 @@
 use exo_sql_pg::{
-    AbstractPredicate, AbstractSelect, AliasedSelectionElement, ColumnPath, Database, Limit,
-    Offset, Ordering, PgExtension, PhysicalColumnPath, RelationId, SQLParamContainer,
-    SchemaObjectName, Selection, SelectionCardinality, SelectionElement, TableId,
-    get_otm_relation_for_columns,
+    AbstractPredicate, AbstractSelect, AliasedSelectionElement, ColumnPath, ColumnPathLink,
+    Database, Limit, Offset, Ordering, PgExtension, PhysicalColumnPath, SQLParamContainer,
+    Selection, SelectionCardinality, SelectionElement,
 };
 
 use sqlparser::ast::{self, Expr, OrderByKind, SelectItem, SetExpr, Statement, Value};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
-use crate::column_path_resolver::{resolve_column_id, resolve_column_path};
+use crate::column_path_resolver::{Scope, resolve_column_path, resolve_relation};
 
 /// Parse an abstract SQL statement into an AbstractSelect<PgExtension>.
 ///
@@ -44,17 +43,17 @@ fn parse_select_query(
         other => return Err(format!("Expected SELECT, got: {other}")),
     };
 
-    let table_id = resolve_root_table(&body.from, database)?;
-    let selection = parse_selection(&body.projection, table_id, database)?;
+    let scopes = [resolve_scope(&body.from, database)?];
+    let selection = parse_selection(&body.projection, &scopes, database)?;
 
     let predicate = match body.selection {
-        Some(expr) => parse_predicate(&expr, table_id, params, database)?,
+        Some(expr) => parse_predicate(&expr, &scopes, params, database)?,
         None => AbstractPredicate::True,
     };
 
     let order_by = match query.order_by {
         Some(order_by) => match order_by.kind {
-            OrderByKind::Expressions(exprs) => Some(parse_order_by(&exprs, table_id, database)?),
+            OrderByKind::Expressions(exprs) => Some(parse_order_by(&exprs, &scopes, database)?),
             OrderByKind::All(_) => return Err("ORDER BY ALL not supported".to_string()),
         },
         None => None,
@@ -83,7 +82,7 @@ fn parse_select_query(
     };
 
     Ok(AbstractSelect {
-        table_id,
+        table_id: scopes[0].table_id,
         selection,
         predicate,
         order_by,
@@ -104,26 +103,22 @@ fn parse_i64_expr(expr: &Expr, context: &str) -> Result<i64, String> {
     }
 }
 
-fn resolve_root_table(
-    from: &[ast::TableWithJoins],
-    database: &Database,
-) -> Result<TableId, String> {
+fn resolve_scope(from: &[ast::TableWithJoins], database: &Database) -> Result<Scope, String> {
     let table_ref = from.first().ok_or("Missing FROM clause")?;
 
     match &table_ref.relation {
-        ast::TableFactor::Table { name, .. } => {
-            let table_name = name.to_string();
-            database
-                .get_table_id(&SchemaObjectName::new(&table_name, None))
-                .ok_or_else(|| format!("Unknown table in FROM: {table_name}"))
-        }
+        ast::TableFactor::Table { name, alias, .. } => Scope::new(
+            database,
+            &name.to_string(),
+            alias.as_ref().map(|alias| alias.name.value.as_str()),
+        ),
         other => Err(format!("Unsupported FROM clause: {other}")),
     }
 }
 
 fn parse_selection(
     projection: &[SelectItem],
-    root_table_id: TableId,
+    scopes: &[Scope],
     database: &Database,
 ) -> Result<Selection<PgExtension>, String> {
     let has_json_fn = projection.iter().any(|item| {
@@ -139,11 +134,11 @@ fn parse_selection(
     for item in projection {
         match item {
             SelectItem::UnnamedExpr(expr) => {
-                let (alias, element) = parse_selection_expr(expr, root_table_id, database)?;
+                let (alias, element) = parse_selection_expr(expr, scopes, database)?;
                 elements.push(AliasedSelectionElement::new(alias, element));
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                let (_, element) = parse_selection_expr(expr, root_table_id, database)?;
+                let (_, element) = parse_selection_expr(expr, scopes, database)?;
                 elements.push(AliasedSelectionElement::new(alias.value.clone(), element));
             }
             other => return Err(format!("Unsupported SELECT item: {other}")),
@@ -168,31 +163,34 @@ fn is_json_function(expr: &Expr) -> bool {
 /// Works for both `CompoundIdentifier` (table.column) and plain `Identifier`.
 fn resolve_expr_to_physical_path(
     expr: &Expr,
-    root_table_id: TableId,
+    scopes: &[Scope],
     database: &Database,
 ) -> Result<(String, PhysicalColumnPath), String> {
-    match expr {
+    let segments = match expr {
         Expr::CompoundIdentifier(parts) => {
-            let segments: Vec<String> = parts.iter().map(|p| p.value.clone()).collect();
-            let (_, column_path) = resolve_column_path(&segments, database)?;
-            let alias = segments[1..].join(".");
-            Ok((alias, column_path))
+            parts.iter().map(|p| p.value.clone()).collect::<Vec<_>>()
         }
-        Expr::Identifier(ident) => {
-            let column_id = resolve_column_id(root_table_id, &ident.value, database)?;
-            Ok((ident.value.clone(), PhysicalColumnPath::leaf(column_id)))
-        }
-        other => Err(format!("Unsupported column reference: {other}")),
-    }
+        Expr::Identifier(ident) => vec![ident.value.clone()],
+        other => return Err(format!("Unsupported column reference: {other}")),
+    };
+    let (_, path) = resolve_column_path(scopes, &segments, database)?;
+    let alias = if segments.len() == 1 {
+        segments[0].clone()
+    } else {
+        segments[1..].join(".")
+    };
+    Ok((alias, path))
 }
 
 fn parse_selection_expr(
     expr: &Expr,
-    root_table_id: TableId,
+    scopes: &[Scope],
     database: &Database,
 ) -> Result<(String, SelectionElement<PgExtension>), String> {
     match expr {
-        Expr::Function(f) if is_json_function(expr) => parse_json_function_expr(f, database),
+        Expr::Function(f) if is_json_function(expr) => {
+            parse_json_function_expr(f, scopes, database)
+        }
         Expr::Value(ast::ValueWithSpan { value, .. }) => match value {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
                 Ok((s.clone(), SelectionElement::Constant(s.clone())))
@@ -200,7 +198,7 @@ fn parse_selection_expr(
             other => Err(format!("Unsupported literal in SELECT: {other}")),
         },
         _ => {
-            let (alias, path) = resolve_expr_to_physical_path(expr, root_table_id, database)?;
+            let (alias, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
             Ok((alias, SelectionElement::Physical(path.leaf_column())))
         }
     }
@@ -210,6 +208,7 @@ fn parse_selection_expr(
 /// into a SubSelect with Json selection on the related table.
 fn parse_json_function_expr(
     func: &ast::Function,
+    scopes: &[Scope],
     database: &Database,
 ) -> Result<(String, SelectionElement<PgExtension>), String> {
     let func_name = func.name.to_string().to_lowercase();
@@ -236,10 +235,8 @@ fn parse_json_function_expr(
     }
 
     // All arguments must be cross-table column paths through the same relation.
-    // E.g., json_object(concerts.venues.id, concerts.venues.name) — all go through "venues".
-    let mut relation_table_id = None;
-    let mut fk_column_ids = None;
-    let mut alias = None;
+    // For example, both arguments of json_object(c.venue_id.id, c.venue_id.name) follow venue_id.
+    let mut relation = None;
     let mut leaf_elements = Vec::new();
 
     for arg in &args {
@@ -261,22 +258,26 @@ fn parse_json_function_expr(
             ));
         }
 
-        let (_, column_path) = resolve_column_path(&segments, database)?;
+        let (_, column_path) = resolve_column_path(scopes, &segments, database)?;
         let leaf_col = column_path.leaf_column();
         let leaf_name = segments.last().unwrap().clone();
-        let this_relation_table = leaf_col.table_id;
 
-        // Extract FK column IDs from the first link in the path (the relation link)
-        let (head_link, _) = column_path.split_head();
-        let this_fk_ids = head_link.self_column_ids();
+        // Subselects link the selected row back to its parent.
+        let (ColumnPathLink::Relation(link), _) = column_path.split_head() else {
+            return Err("Expected a relation in the JSON path".to_string());
+        };
+        let pairs = link
+            .column_pairs
+            .iter()
+            .map(|pair| pair.flipped())
+            .collect::<Vec<_>>();
+        let this_relation_id = resolve_relation(&pairs, database)?;
 
-        match relation_table_id {
-            None => {
-                relation_table_id = Some(this_relation_table);
-                fk_column_ids = Some(this_fk_ids);
-                alias = Some(segments[1].clone());
-            }
-            Some(existing) if existing != this_relation_table => {
+        match &relation {
+            None => relation = Some((this_relation_id, leaf_col.table_id, segments[1].clone())),
+            Some((id, table_id, _))
+                if *id != this_relation_id || *table_id != leaf_col.table_id =>
+            {
                 return Err(
                     "All json_object/json_agg arguments must reference the same relation"
                         .to_string(),
@@ -291,17 +292,9 @@ fn parse_json_function_expr(
         ));
     }
 
-    let fk_column_ids = fk_column_ids.unwrap();
-    let relation_table_id = relation_table_id.unwrap();
-    let alias = alias.unwrap();
-
-    let relation_id = RelationId::OneToMany(
-        get_otm_relation_for_columns(&fk_column_ids, database)
-            .ok_or("Failed to find relation for FK columns")?,
-    );
-
+    let (relation_id, table_id, alias) = relation.unwrap();
     let sub_select = AbstractSelect {
-        table_id: relation_table_id,
+        table_id,
         selection: Selection::Json(leaf_elements, cardinality),
         predicate: AbstractPredicate::True,
         order_by: None,
@@ -317,25 +310,25 @@ fn parse_json_function_expr(
 
 fn parse_predicate(
     expr: &Expr,
-    root_table_id: TableId,
+    scopes: &[Scope],
     params: &[serde_json::Value],
     database: &Database,
 ) -> Result<AbstractPredicate<PgExtension>, String> {
     match expr {
         Expr::BinaryOp { left, op, right } => match op {
             ast::BinaryOperator::And => {
-                let left = parse_predicate(left, root_table_id, params, database)?;
-                let right = parse_predicate(right, root_table_id, params, database)?;
+                let left = parse_predicate(left, scopes, params, database)?;
+                let right = parse_predicate(right, scopes, params, database)?;
                 Ok(AbstractPredicate::And(Box::new(left), Box::new(right)))
             }
             ast::BinaryOperator::Or => {
-                let left = parse_predicate(left, root_table_id, params, database)?;
-                let right = parse_predicate(right, root_table_id, params, database)?;
+                let left = parse_predicate(left, scopes, params, database)?;
+                let right = parse_predicate(right, scopes, params, database)?;
                 Ok(AbstractPredicate::Or(Box::new(left), Box::new(right)))
             }
             _ => {
-                let left_path = parse_column_path_expr(left, root_table_id, params, database)?;
-                let right_path = parse_column_path_expr(right, root_table_id, params, database)?;
+                let left_path = parse_column_path_expr(left, scopes, params, database)?;
+                let right_path = parse_column_path_expr(right, scopes, params, database)?;
 
                 match op {
                     ast::BinaryOperator::Eq => Ok(AbstractPredicate::Eq(left_path, right_path)),
@@ -352,23 +345,23 @@ fn parse_predicate(
             op: ast::UnaryOperator::Not,
             expr,
         } => {
-            let inner = parse_predicate(expr, root_table_id, params, database)?;
+            let inner = parse_predicate(expr, scopes, params, database)?;
             Ok(AbstractPredicate::Not(Box::new(inner)))
         }
-        Expr::Nested(inner) => parse_predicate(inner, root_table_id, params, database),
+        Expr::Nested(inner) => parse_predicate(inner, scopes, params, database),
         other => Err(format!("Unsupported predicate expression: {other}")),
     }
 }
 
 fn parse_column_path_expr(
     expr: &Expr,
-    root_table_id: TableId,
+    scopes: &[Scope],
     params: &[serde_json::Value],
     database: &Database,
 ) -> Result<ColumnPath<PgExtension>, String> {
     match expr {
         Expr::CompoundIdentifier(_) | Expr::Identifier(_) => {
-            let (_, path) = resolve_expr_to_physical_path(expr, root_table_id, database)?;
+            let (_, path) = resolve_expr_to_physical_path(expr, scopes, database)?;
             Ok(ColumnPath::Physical(path))
         }
         Expr::Value(ast::ValueWithSpan { value, .. }) => match value {
@@ -452,7 +445,7 @@ fn json_value_to_column_path(value: &serde_json::Value) -> Result<ColumnPath<PgE
 
 fn parse_order_by(
     order_by_exprs: &[ast::OrderByExpr],
-    root_table_id: TableId,
+    scopes: &[Scope],
     database: &Database,
 ) -> Result<exo_sql_pg::AbstractOrderBy<PgExtension>, String> {
     use exo_sql_model::order_by::AbstractOrderByExpr;
@@ -460,8 +453,7 @@ fn parse_order_by(
     let mut elements = Vec::new();
 
     for expr in order_by_exprs {
-        let (_, physical_path) =
-            resolve_expr_to_physical_path(&expr.expr, root_table_id, database)?;
+        let (_, physical_path) = resolve_expr_to_physical_path(&expr.expr, scopes, database)?;
 
         let ordering = match &expr.options.sort {
             Some(ast::OrderBySort::Asc) | None => Ordering::Asc,
