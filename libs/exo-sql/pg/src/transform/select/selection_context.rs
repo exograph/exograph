@@ -9,9 +9,7 @@
 
 use crate::PgAbstractSelect;
 use exo_sql_core::Database;
-use exo_sql_model::{
-    AbstractPredicateExt, ColumnPath, PhysicalColumnPath, selection_level::SelectionLevel,
-};
+use exo_sql_model::{AbstractPredicateExt, PhysicalColumnPath, selection_level::SelectionLevel};
 
 use crate::pg::Postgres;
 
@@ -38,11 +36,8 @@ impl<'c> SelectionContext<'c> {
         let predicate_column_paths: Vec<_> = abstract_select
             .predicate
             .column_paths()
-            .iter()
-            .flat_map(|p| match p {
-                ColumnPath::Physical(links) => Some(links.clone()),
-                _ => None,
-            })
+            .into_iter()
+            .cloned()
             .collect();
 
         let order_by_column_paths: Vec<_> = abstract_select

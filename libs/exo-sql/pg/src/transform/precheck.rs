@@ -1,12 +1,12 @@
 use crate::{
-    Column, PgAbstractPredicate, PgAbstractSelect, PgColumnPath, PgExtension,
+    Column, PgAbstractPredicate, PgAbstractSelect, PgExtension,
     core::{select::Select, table::Table},
     pg::Postgres,
     transaction::{TransactionScript, TransactionStep},
 };
 use exo_sql_core::{ColumnId, Database, DatabaseError, TableId};
 use exo_sql_model::{
-    AbstractPredicateExt, AliasedSelectionElement, ColumnPath, Selection, SelectionElement,
+    AbstractPredicateExt, AliasedSelectionElement, Selection, SelectionElement,
     selection_level::SelectionLevel,
     transformer::{PredicateTransformer, SelectTransformer},
 };
@@ -43,22 +43,10 @@ fn compute_precheck_query(
         return Ok(None);
     }
 
-    fn get_lead_table_ids(column_path: &PgColumnPath) -> Vec<TableId> {
-        match column_path {
-            ColumnPath::Physical(physical_path) => vec![physical_path.lead_table_id()],
-            ColumnPath::Predicate(predicate) => predicate
-                .column_paths()
-                .iter()
-                .flat_map(|path| get_lead_table_ids(path))
-                .collect(),
-            ColumnPath::Param(_) | ColumnPath::Null => vec![],
-        }
-    }
-
-    let lead_table_ids: Vec<_> = predicate
-        .column_paths()
+    let lead_table_ids: Vec<TableId> = predicate
+        .row_columns()
         .iter()
-        .flat_map(|path| get_lead_table_ids(path))
+        .map(|column_id| column_id.table_id)
         .collect();
 
     let lead_table_id = match &lead_table_ids[..] {
@@ -121,37 +109,29 @@ pub(crate) fn compute_row_precheck_select(
         row: &[(ColumnId, Column)],
         database: &Database,
     ) -> Result<(), DatabaseError> {
+        // Each path reads its own column or a relation's key from the row.
         predicate
-            .column_paths()
+            .row_columns()
             .into_iter()
-            .try_for_each(|column_path| match column_path {
-                ColumnPath::Physical(physical_path) => {
-                    if physical_path.lead_table_id() != table_id {
-                        return Err(DatabaseError::Precheck(format!(
-                            "A precheck for a row of '{}' refers to a path from '{}'",
-                            database.get_table(table_id).name.name,
-                            database.get_table(physical_path.lead_table_id()).name.name
-                        )));
-                    }
+            .try_for_each(|column_id| {
+                if column_id.table_id != table_id {
+                    return Err(DatabaseError::Precheck(format!(
+                        "A precheck for a row of '{}' refers to a path from '{}'",
+                        database.get_table(table_id).name.name,
+                        database.get_table(column_id.table_id).name.name
+                    )));
+                }
 
-                    // The columns of the row that the path reads (its own column, or the relation's key)
-                    let (head, _) = physical_path.split_head();
-                    let missing_column_id = head.self_column_ids().into_iter().find(|column_id| {
-                        !row.iter()
-                            .any(|(row_column_id, _)| row_column_id == column_id)
-                    });
-                    if let Some(missing_column_id) = missing_column_id {
-                        return Err(DatabaseError::Precheck(format!(
-                            "A precheck refers to the column '{}', which the row doesn't have",
-                            missing_column_id.get_column(database).name
-                        )));
-                    }
-                    Ok(())
+                if !row
+                    .iter()
+                    .any(|(row_column_id, _)| *row_column_id == column_id)
+                {
+                    return Err(DatabaseError::Precheck(format!(
+                        "A precheck refers to the column '{}', which the row doesn't have",
+                        column_id.get_column(database).name
+                    )));
                 }
-                ColumnPath::Predicate(predicate) => {
-                    check_row_columns(predicate, table_id, row, database)
-                }
-                ColumnPath::Param(_) | ColumnPath::Null => Ok(()),
+                Ok(())
             })
     }
 
@@ -178,8 +158,10 @@ mod tests {
     use multiplatform_test::multiplatform_test;
 
     use crate::{
-        ExpressionBuilder, sql_param_container::SQLParamContainer, test_database_builder::*,
+        ExpressionBuilder, PgColumnPath, sql_param_container::SQLParamContainer,
+        test_database_builder::*,
     };
+    use exo_sql_model::ColumnPath;
 
     use super::*;
 
