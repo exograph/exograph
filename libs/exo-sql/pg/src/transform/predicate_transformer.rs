@@ -49,59 +49,50 @@ fn to_join_predicate(
     selection_level: &SelectionLevel,
     database: &Database,
 ) -> ConcretePredicate {
-    let compute_leaf_column =
-        |column_path: &PgColumnPath| leaf_column(column_path, selection_level, database);
+    to_concrete_predicate(predicate, &|column_path| {
+        leaf_column(column_path, selection_level, database)
+    })
+}
+
+/// Convert an abstract predicate to a concrete one, with `leaf` converting each operand.
+fn to_concrete_predicate(
+    predicate: &PgAbstractPredicate,
+    leaf: &dyn Fn(&PgColumnPath) -> Column,
+) -> ConcretePredicate {
+    let recurse = |predicate| to_concrete_predicate(predicate, leaf);
 
     match predicate {
         AbstractPredicate::True => ConcretePredicate::True,
         AbstractPredicate::False => ConcretePredicate::False,
 
-        AbstractPredicate::Eq(l, r) => {
-            ConcretePredicate::eq(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::Neq(l, r) => {
-            ConcretePredicate::neq(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::Lt(l, r) => {
-            ConcretePredicate::Lt(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::Lte(l, r) => {
-            ConcretePredicate::Lte(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::Gt(l, r) => {
-            ConcretePredicate::Gt(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::Gte(l, r) => {
-            ConcretePredicate::Gte(compute_leaf_column(l), compute_leaf_column(r))
-        }
-        AbstractPredicate::In(l, r) => {
-            ConcretePredicate::In(compute_leaf_column(l), compute_leaf_column(r))
-        }
+        AbstractPredicate::Eq(l, r) => ConcretePredicate::eq(leaf(l), leaf(r)),
+        AbstractPredicate::Neq(l, r) => ConcretePredicate::neq(leaf(l), leaf(r)),
+        AbstractPredicate::Lt(l, r) => ConcretePredicate::Lt(leaf(l), leaf(r)),
+        AbstractPredicate::Lte(l, r) => ConcretePredicate::Lte(leaf(l), leaf(r)),
+        AbstractPredicate::Gt(l, r) => ConcretePredicate::Gt(leaf(l), leaf(r)),
+        AbstractPredicate::Gte(l, r) => ConcretePredicate::Gte(leaf(l), leaf(r)),
+        AbstractPredicate::In(l, r) => ConcretePredicate::In(leaf(l), leaf(r)),
 
         AbstractPredicate::StringLike(l, r, cs) => {
-            ConcretePredicate::StringLike(compute_leaf_column(l), compute_leaf_column(r), *cs)
+            ConcretePredicate::StringLike(leaf(l), leaf(r), *cs)
         }
         AbstractPredicate::StringStartsWith(l, r) => {
-            ConcretePredicate::StringStartsWith(compute_leaf_column(l), compute_leaf_column(r))
+            ConcretePredicate::StringStartsWith(leaf(l), leaf(r))
         }
         AbstractPredicate::StringEndsWith(l, r) => {
-            ConcretePredicate::StringEndsWith(compute_leaf_column(l), compute_leaf_column(r))
+            ConcretePredicate::StringEndsWith(leaf(l), leaf(r))
         }
 
-        AbstractPredicate::JsonContains(l, r) => {
-            ConcretePredicate::JsonContains(compute_leaf_column(l), compute_leaf_column(r))
-        }
+        AbstractPredicate::JsonContains(l, r) => ConcretePredicate::JsonContains(leaf(l), leaf(r)),
         AbstractPredicate::JsonContainedBy(l, r) => {
-            ConcretePredicate::JsonContainedBy(compute_leaf_column(l), compute_leaf_column(r))
+            ConcretePredicate::JsonContainedBy(leaf(l), leaf(r))
         }
-        AbstractPredicate::JsonMatchKey(l, r) => {
-            ConcretePredicate::JsonMatchKey(compute_leaf_column(l), compute_leaf_column(r))
-        }
+        AbstractPredicate::JsonMatchKey(l, r) => ConcretePredicate::JsonMatchKey(leaf(l), leaf(r)),
         AbstractPredicate::JsonMatchAnyKey(l, r) => {
-            ConcretePredicate::JsonMatchAnyKey(compute_leaf_column(l), compute_leaf_column(r))
+            ConcretePredicate::JsonMatchAnyKey(leaf(l), leaf(r))
         }
         AbstractPredicate::JsonMatchAllKeys(l, r) => {
-            ConcretePredicate::JsonMatchAllKeys(compute_leaf_column(l), compute_leaf_column(r))
+            ConcretePredicate::JsonMatchAllKeys(leaf(l), leaf(r))
         }
 
         AbstractPredicate::Extension(PgPredicateExtension::VectorDistance {
@@ -111,24 +102,16 @@ fn to_join_predicate(
             comparator,
             threshold,
         }) => ConcretePredicate::Extension(PgPredicateExtension::VectorDistance {
-            lhs: compute_leaf_column(lhs),
-            rhs: compute_leaf_column(rhs),
+            lhs: leaf(lhs),
+            rhs: leaf(rhs),
             distance_function: *distance_function,
             comparator: *comparator,
-            threshold: compute_leaf_column(threshold),
+            threshold: leaf(threshold),
         }),
 
-        AbstractPredicate::And(l, r) => ConcretePredicate::and(
-            to_join_predicate(l, selection_level, database),
-            to_join_predicate(r, selection_level, database),
-        ),
-        AbstractPredicate::Or(l, r) => ConcretePredicate::or(
-            to_join_predicate(l, selection_level, database),
-            to_join_predicate(r, selection_level, database),
-        ),
-        AbstractPredicate::Not(p) => {
-            ConcretePredicate::Not(Box::new(to_join_predicate(p, selection_level, database)))
-        }
+        AbstractPredicate::And(l, r) => ConcretePredicate::and(recurse(l), recurse(r)),
+        AbstractPredicate::Or(l, r) => ConcretePredicate::or(recurse(l), recurse(r)),
+        AbstractPredicate::Not(p) => ConcretePredicate::Not(Box::new(recurse(p))),
     }
 }
 
