@@ -1,0 +1,10 @@
+# Teams without alice as a member. A member without a team (who would make NOT IN null) doesn't matter.
+[query]
+statement = "select teams.id, teams.name from teams where not exists (select members.id from members where members.team_id = teams.id and members.user_id = 1)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 2, name = "team2" },
+  { id = 3, name = "team3" },
+]

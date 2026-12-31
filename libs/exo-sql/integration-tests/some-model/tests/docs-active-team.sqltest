@@ -1,0 +1,10 @@
+# Docs of an active team: a many-to-one relation without a row (d4) has no related row
+[query]
+statement = "select docs.id, docs.name from docs where exists (select teams.id from teams where teams.id = docs.team_id and teams.active = true)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "d1-for-team1" },
+  { id = 2, name = "d2-for-team2" },
+]

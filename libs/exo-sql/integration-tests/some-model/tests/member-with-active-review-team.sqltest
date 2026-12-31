@@ -1,0 +1,9 @@
+# Proposals of a team with alice, reviewed by an active team: the body goes through a relation of the outermost proposal
+[query]
+statement = "select proposals.id, proposals.name from proposals where exists (select teams.id from teams where teams.id = proposals.team_id and exists (select members.id from members where members.team_id = teams.id and members.user_id = 1 and proposals.review_team_id.active = true))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "p1-for-team1-review-team2" },
+]

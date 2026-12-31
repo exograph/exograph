@@ -1,0 +1,10 @@
+# Employees with a peer: the inner body refers to the outermost employee
+[query]
+statement = "select employees.id, employees.name from employees where exists (select manager.id from employees as manager where manager.id = employees.manager_id and exists (select peer.id from employees as peer where peer.manager_id = manager.id and peer.id <> employees.id))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 3, name = "eng1" },
+  { id = 4, name = "eng2" },
+]

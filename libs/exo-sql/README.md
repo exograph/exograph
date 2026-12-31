@@ -100,6 +100,14 @@ Queries use standard SQL parsed by `sqlparser-rs`, with dot-notation column path
 
 Relation segments use the FK column name directly (e.g., `venue_id`, not `venue` or `venues`). This is unambiguous and handles multiple FKs to the same table (e.g., `main_venue_id` vs `alt_venue_id`).
 
+`[NOT] EXISTS (SELECT ... FROM <table> [AS <alias>] WHERE <correlation> AND <body>)` is a `Some` predicate over a relation. The correlation equates the related row's columns with the enclosing row's (`concerts.venue_id = venues.id`), which identifies the relation; the rest of the `WHERE` is the body. In the body, a path starting with the alias (or table) of an enclosing row refers to that row, which an alias makes unambiguous for a self-relation. Every top-level `=` between a column of the enclosing row and a column of the related row is part of the correlation, so such a comparison can't be in the body:
+
+```toml
+[query]
+# Employees with a report
+statement = "select employees.id from employees where exists (select reports.id from employees as reports where reports.manager_id = employees.id)"
+```
+
 ### JSON Aggregate Selection
 
 Use `json_object()` or `json_agg()` to select nested related data:

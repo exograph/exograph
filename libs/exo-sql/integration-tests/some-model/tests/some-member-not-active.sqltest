@@ -1,0 +1,9 @@
+# Teams with a member that is known not to be active
+[query]
+statement = "select teams.id, teams.name from teams where exists (select members.id from members where members.team_id = teams.id and not (members.active = true))"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 2, name = "team2" },
+]

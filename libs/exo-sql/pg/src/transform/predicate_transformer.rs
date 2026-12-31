@@ -12,9 +12,9 @@ use crate::core::pg_extension::PgPredicateExtension;
 use crate::core::vector::VectorDistanceFunction;
 use crate::{
     Column, PgAbstractPredicate, PgAbstractSelect, PgColumnPath, PgExtension,
-    core::ConcretePredicate,
+    core::{ConcretePredicate, join::LeftJoin, select::Select, table::Table},
 };
-use exo_sql_core::Database;
+use exo_sql_core::{Database, RelationId, TableId};
 use exo_sql_model::{
     AbstractPredicate, AliasedSelectionElement, ColumnPath, Selection, SelectionElement,
     column_path::{ColumnPathLink, RelationLink},
@@ -49,17 +49,28 @@ fn to_join_predicate(
     selection_level: &SelectionLevel,
     database: &Database,
 ) -> ConcretePredicate {
-    to_concrete_predicate(predicate, &|column_path| {
-        leaf_column(column_path, selection_level, database)
-    })
+    to_concrete_predicate(
+        predicate,
+        &|column_path| leaf_column(column_path, selection_level, database),
+        &|relation, body| {
+            let row_table_id = relation.self_table_id(database);
+            let row_scope = Scope {
+                table_id: row_table_id,
+                alias: selection_level.self_referencing_table_alias(row_table_id, database),
+            };
+            exists_predicate(relation, body, &[row_scope], database)
+        },
+    )
 }
 
-/// Convert an abstract predicate to a concrete one, with `leaf` converting each operand.
+/// Convert an abstract predicate to a concrete one, with `leaf` converting each operand and
+/// `some` converting each `Some`.
 fn to_concrete_predicate(
     predicate: &PgAbstractPredicate,
     leaf: &dyn Fn(&PgColumnPath) -> Column,
+    some: &dyn Fn(&RelationId, &PgAbstractPredicate) -> ConcretePredicate,
 ) -> ConcretePredicate {
-    let recurse = |predicate| to_concrete_predicate(predicate, leaf);
+    let recurse = |predicate| to_concrete_predicate(predicate, leaf, some);
 
     match predicate {
         AbstractPredicate::True => ConcretePredicate::True,
@@ -112,6 +123,186 @@ fn to_concrete_predicate(
         AbstractPredicate::And(l, r) => ConcretePredicate::and(recurse(l), recurse(r)),
         AbstractPredicate::Or(l, r) => ConcretePredicate::or(recurse(l), recurse(r)),
         AbstractPredicate::Not(p) => ConcretePredicate::Not(Box::new(recurse(p))),
+
+        AbstractPredicate::Some { relation, body } => some(relation, body),
+    }
+}
+
+/// A row that the body of a `Some` can refer to: the row of the table with the alias.
+#[derive(Debug, Clone)]
+struct Scope {
+    table_id: TableId,
+    alias: Option<String>,
+}
+
+/// `EXISTS` over the rows related through `relation` to the innermost row of `scopes` that
+/// satisfy `body`. For example, for the venues with a concert named "C1":
+///
+/// ```sql
+/// EXISTS (SELECT '1' FROM "concerts" AS "concerts$exists1"
+///   WHERE "concerts$exists1"."venue_id" = "venues"."id" AND "concerts$exists1"."name" = $1)
+/// ```
+///
+/// Each nesting of `Some` aliases its table, so that the body can tell its row from the
+/// enclosing rows, even through a self-relation.
+fn exists_predicate(
+    relation: &RelationId,
+    body: &PgAbstractPredicate,
+    scopes: &[Scope],
+    database: &Database,
+) -> ConcretePredicate {
+    let row_scope = scopes
+        .last()
+        .expect("A `Some` has a row whose relation it follows");
+
+    let related_table_id = relation.linked_table_id(database);
+    let related_scope = Scope {
+        table_id: related_table_id,
+        alias: Some(format!(
+            "{}$exists{}",
+            database
+                .get_table(related_table_id)
+                .name
+                .fully_qualified_name_with_sep("$"),
+            scopes.len()
+        )),
+    };
+
+    let correlation =
+        relation
+            .column_pairs(database)
+            .into_iter()
+            .fold(ConcretePredicate::True, |acc, pair| {
+                ConcretePredicate::and(
+                    acc,
+                    ConcretePredicate::Eq(
+                        Column::physical(pair.foreign_column_id, related_scope.alias.clone()),
+                        Column::physical(pair.self_column_id, row_scope.alias.clone()),
+                    ),
+                )
+            });
+
+    let body_scopes: Vec<Scope> = scopes
+        .iter()
+        .cloned()
+        .chain(std::iter::once(related_scope.clone()))
+        .collect();
+
+    let body = to_concrete_predicate(
+        body,
+        &|column_path| scoped_leaf_column(column_path, &body_scopes, database),
+        &|relation, body| exists_predicate(relation, body, &body_scopes, database),
+    );
+
+    ConcretePredicate::Exists(Box::new(Select {
+        table: Table::physical(related_table_id, related_scope.alias),
+        columns: vec![Column::Constant("1".to_string())],
+        predicate: ConcretePredicate::and(correlation, body),
+        order_by: None,
+        offset: None,
+        limit: None,
+        group_by: None,
+        top_level_selection: false,
+    }))
+}
+
+/// An operand in the body of a `Some`, whose paths start from a row of `scopes` (the innermost
+/// for a physical path).
+///
+/// A path through relations is the value at its end, or null if a relation on the way has no
+/// row, so it becomes a sub-select of that value:
+///
+/// ```sql
+/// (SELECT "venues$exists1$path1"."name" FROM "venues" AS "venues$exists1$path1"
+///   WHERE "venues$exists1$path1"."id" = "concerts$exists1"."venue_id")
+/// ```
+fn scoped_leaf_column(column_path: &PgColumnPath, scopes: &[Scope], database: &Database) -> Column {
+    let (scope, path) = match column_path {
+        ColumnPath::Physical(path) => (scopes.last(), path),
+        ColumnPath::Outer { depth, path } => (
+            scopes
+                .len()
+                .checked_sub(depth + 1)
+                .and_then(|index| scopes.get(index)),
+            path,
+        ),
+        ColumnPath::Param(param) => return Column::Param(param.clone()),
+        ColumnPath::Null => return Column::Null,
+        ColumnPath::Predicate(_) => unreachable!(),
+    };
+    let scope = scope.expect("An outer path refers to a row that encloses it");
+
+    let (head, tail) = path.split_head();
+    let ColumnPathLink::Relation(first_link) = head else {
+        return Column::physical(path.leaf_column(), scope.alias.clone());
+    };
+    let tail = tail.expect("A relation link is followed by a column");
+
+    let alias_prefix = scope.alias.clone().unwrap_or_else(|| {
+        database
+            .get_table(scope.table_id)
+            .name
+            .fully_qualified_name_with_sep("$")
+    });
+    let link_alias = |index: usize| format!("{alias_prefix}$path{index}");
+
+    let link_predicate = |link: &RelationLink, self_alias: Option<String>, linked_alias: String| {
+        link.column_pairs
+            .iter()
+            .fold(ConcretePredicate::True, |acc, pair| {
+                ConcretePredicate::and(
+                    acc,
+                    ConcretePredicate::Eq(
+                        Column::physical(pair.foreign_column_id, Some(linked_alias.clone())),
+                        Column::physical(pair.self_column_id, self_alias.clone()),
+                    ),
+                )
+            })
+    };
+
+    let check_many_to_one = |link: &RelationLink| {
+        assert!(
+            !ColumnPathLink::Relation(link.clone()).is_one_to_many(database),
+            "A path in the body of a `Some` goes through a one-to-many relation; use a nested `Some`"
+        );
+    };
+
+    check_many_to_one(&first_link);
+
+    // The first related row is found through the scope's row; the rest are joined to it
+    let mut table = Table::physical(first_link.linked_table_id, Some(link_alias(1)));
+    let predicate = link_predicate(&first_link, scope.alias.clone(), link_alias(1));
+
+    let mut index = 1;
+    let mut rest = tail;
+    loop {
+        let (link, next) = rest.split_head();
+        match link {
+            ColumnPathLink::Leaf(column_id) => {
+                return Column::SubSelect(Box::new(Select {
+                    table,
+                    columns: vec![Column::physical(column_id, Some(link_alias(index)))],
+                    predicate,
+                    order_by: None,
+                    offset: None,
+                    limit: None,
+                    group_by: None,
+                    top_level_selection: false,
+                }));
+            }
+            ColumnPathLink::Relation(link) => {
+                check_many_to_one(&link);
+                let join_predicate =
+                    link_predicate(&link, Some(link_alias(index)), link_alias(index + 1));
+                table = Table::Join(Box::new(LeftJoin::new(
+                    table,
+                    Table::physical(link.linked_table_id, Some(link_alias(index + 1))),
+                    join_predicate,
+                )));
+                index += 1;
+                rest = next.expect("A relation link is followed by a column");
+            }
+        }
     }
 }
 
@@ -231,6 +422,9 @@ fn leaf_column(
         }
         ColumnPath::Param(l) => Column::Param(l.clone()),
         ColumnPath::Null => Column::Null,
+        ColumnPath::Outer { .. } => {
+            unreachable!("An outer path appears only in the body of a `Some`")
+        }
         ColumnPath::Predicate(_) => unreachable!(),
     }
 }
@@ -251,7 +445,10 @@ fn attempt_subselect_predicate(
                     _ => None,
                 }
             }
-            ColumnPath::Param(_) | ColumnPath::Null | ColumnPath::Predicate(_) => None,
+            ColumnPath::Param(_)
+            | ColumnPath::Null
+            | ColumnPath::Predicate(_)
+            | ColumnPath::Outer { .. } => None,
         }
     }
 
@@ -378,6 +575,8 @@ fn attempt_subselect_predicate(
         AbstractPredicate::Or(l, r) => logical_binary_op(l, r, AbstractPredicate::Or),
         AbstractPredicate::Not(p) => attempt_subselect_predicate(p)
             .map(|(p_link, p_path)| (p_link, AbstractPredicate::Not(Box::new(p_path)))),
+        // An `EXISTS` finds its own rows, so it doesn't need a sub-select
+        AbstractPredicate::Some { .. } => None,
     }
 }
 
@@ -387,6 +586,7 @@ mod tests {
     use crate::{
         CaseSensitivity, PgAbstractPredicate, PgColumnPath, sql_param_container::SQLParamContainer,
     };
+    use exo_sql_core::physical_column::get_otm_relation_for_columns;
     use exo_sql_model::{AbstractPredicate, ColumnPath, PhysicalColumnPath};
 
     use crate::pg::Postgres;
@@ -536,6 +736,83 @@ mod tests {
                         "v1".to_string()
                     );
                 }
+            },
+        );
+    }
+
+    #[multiplatform_test]
+    fn some_through_one_to_many() {
+        TestSetup::with_setup(
+            |TestSetup {
+                 database,
+                 concerts_name_column,
+                 concerts_venue_id_column,
+                 ..
+             }| {
+                // Venues with a concert named "c1"
+                let abstract_predicate = AbstractPredicate::Some {
+                    relation: RelationId::OneToMany(
+                        get_otm_relation_for_columns(&[concerts_venue_id_column], &database)
+                            .unwrap(),
+                    ),
+                    body: Box::new(AbstractPredicate::Eq(
+                        ColumnPath::Physical(PhysicalColumnPath::leaf(concerts_name_column)),
+                        ColumnPath::Param(SQLParamContainer::string("c1".to_string())),
+                    )),
+                };
+
+                for tables_supplied in [true, false] {
+                    let predicate = Postgres {}.to_predicate(
+                        &abstract_predicate,
+                        &SelectionLevel::TopLevel,
+                        tables_supplied,
+                        &database,
+                    );
+                    assert_binding!(
+                        predicate.to_sql(&database),
+                        r#"EXISTS (SELECT '1' FROM "concerts" AS "concerts$exists1" WHERE ("concerts$exists1"."venue_id" = "venues"."id" AND "concerts$exists1"."name" = $1))"#,
+                        "c1".to_string()
+                    );
+                }
+            },
+        );
+    }
+
+    #[multiplatform_test]
+    fn negated_some_through_self_relation_with_outer_path() {
+        TestSetup::with_setup(
+            |TestSetup {
+                 database,
+                 venues_name_column,
+                 venues_parent_venue_id_column,
+                 ..
+             }| {
+                // Venues without a child venue of the same name: the child venue's table is
+                // aliased, so the body can refer to both venues
+                let abstract_predicate = !AbstractPredicate::Some {
+                    relation: RelationId::OneToMany(
+                        get_otm_relation_for_columns(&[venues_parent_venue_id_column], &database)
+                            .unwrap(),
+                    ),
+                    body: Box::new(AbstractPredicate::Eq(
+                        ColumnPath::Physical(PhysicalColumnPath::leaf(venues_name_column)),
+                        ColumnPath::Outer {
+                            depth: 1,
+                            path: PhysicalColumnPath::leaf(venues_name_column),
+                        },
+                    )),
+                };
+
+                let predicate = Postgres {}.to_predicate(
+                    &abstract_predicate,
+                    &SelectionLevel::TopLevel,
+                    true,
+                    &database,
+                );
+                assert_binding!(
+                    predicate.to_sql(&database),
+                    r#"NOT(EXISTS (SELECT '1' FROM "venues" AS "venues$exists1" WHERE ("venues$exists1"."parent_venue_id" = "venues"."id" AND "venues$exists1"."name" = "venues"."name")))"#
+                );
             },
         );
     }

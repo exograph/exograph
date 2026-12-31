@@ -1,0 +1,10 @@
+# Employees with a report: a one-to-many self-relation
+[query]
+statement = "select employees.id, employees.name from employees where exists (select reports.id from employees as reports where reports.manager_id = employees.id)"
+
+[expect]
+unordered_paths = ["/"]
+result = [
+  { id = 1, name = "ceo" },
+  { id = 2, name = "vp" },
+]
