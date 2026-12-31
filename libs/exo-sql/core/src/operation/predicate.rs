@@ -10,6 +10,7 @@
 use super::Column;
 use super::DatabaseExtension;
 use super::ParamEquality;
+use super::select::Select;
 
 /// Case sensitivity for string predicates.
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -62,6 +63,9 @@ pub enum Predicate<Ext: DatabaseExtension> {
     Or(Box<Predicate<Ext>>, Box<Predicate<Ext>>),
     // Prefer Predicate::not(), which simplifies the clause
     Not(Box<Predicate<Ext>>),
+
+    /// True if the select returns a row (`EXISTS (SELECT ...)`)
+    Exists(Box<Select<Ext>>),
 }
 
 impl<Ext: DatabaseExtension> Predicate<Ext> {

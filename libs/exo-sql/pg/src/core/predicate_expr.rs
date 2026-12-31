@@ -125,6 +125,11 @@ impl ExpressionBuilder for ConcretePredicate {
                 predicate.build(database, builder);
                 builder.push(')');
             }
+            ConcretePredicate::Exists(select) => {
+                builder.push_str("EXISTS (");
+                select.build(database, builder);
+                builder.push(')');
+            }
         }
     }
 }
@@ -167,6 +172,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::core::{select::Select, table::Table};
     use crate::sql_param_container::SQLParamContainer;
     use crate::test_database_builder::*;
     use exo_sql_core::{ColumnId, Database, SchemaObjectName};
@@ -202,6 +208,44 @@ mod tests {
         let predicate = Predicate::Eq(age_col, age_value_col);
 
         assert_binding!(predicate.to_sql(&database), r#""people"."age" = $1"#, 5);
+    }
+
+    #[multiplatform_test]
+    fn exists_predicate() {
+        let database = DatabaseBuilder::new()
+            .table("people", vec![pk("id"), int("age")])
+            .build();
+
+        let people_table_id = database
+            .get_table_id(&SchemaObjectName::new("people", None))
+            .unwrap();
+        let age_column_id = database.get_column_id(people_table_id, "age").unwrap();
+
+        let age_col = Column::physical(age_column_id, None);
+        let age_value_col = Column::Param(SQLParamContainer::i32(5));
+
+        let select = Select {
+            table: Table::physical(people_table_id, None),
+            columns: vec![Column::Constant("1".to_string())],
+            predicate: ConcretePredicate::Eq(age_col, age_value_col),
+            order_by: None,
+            limit: None,
+            offset: None,
+            group_by: None,
+            top_level_selection: false,
+        };
+        let predicate = ConcretePredicate::Exists(Box::new(select));
+
+        assert_binding!(
+            predicate.to_sql(&database),
+            r#"EXISTS (SELECT '1' FROM "people" WHERE "people"."age" = $1)"#,
+            5
+        );
+        assert_binding!(
+            (!predicate).to_sql(&database),
+            r#"NOT(EXISTS (SELECT '1' FROM "people" WHERE "people"."age" = $1))"#,
+            5
+        );
     }
 
     #[multiplatform_test]
