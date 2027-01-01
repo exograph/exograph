@@ -21,7 +21,7 @@ CREATE TABLE concerts (
 );
 
 CREATE TABLE concert_artists (
-    id SERIAL PRIMARY KEY,
     concert_id INT REFERENCES concerts(id),
-    artist_id INT REFERENCES artists(id)
+    artist_id INT REFERENCES artists(id),
+    PRIMARY KEY (concert_id, artist_id)
 );

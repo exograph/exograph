@@ -262,7 +262,7 @@ fn scoped_leaf_column(column_path: &PgColumnPath, scopes: &[Scope], database: &D
 
     let check_many_to_one = |link: &RelationLink| {
         assert!(
-            !ColumnPathLink::Relation(link.clone()).is_one_to_many(database),
+            !link.is_one_to_many(database),
             "A path in the body of a `Some` goes through a one-to-many relation; use a nested `Some`"
         );
     };

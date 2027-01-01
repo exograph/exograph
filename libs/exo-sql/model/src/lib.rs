@@ -10,6 +10,7 @@
 pub mod column_path;
 pub mod database_backend;
 pub mod delete;
+pub mod evaluation;
 pub mod insert;
 pub mod operation;
 pub mod order_by;
