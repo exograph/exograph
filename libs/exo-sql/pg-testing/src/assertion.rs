@@ -159,7 +159,7 @@ fn format_path(path: &[String]) -> String {
     }
 }
 
-fn row_to_json(row: &Row) -> Result<Value> {
+pub(crate) fn row_to_json(row: &Row) -> Result<Value> {
     let mut map = serde_json::Map::new();
     for (i, column) in row.columns().iter().enumerate() {
         let name = column.name().to_string();
