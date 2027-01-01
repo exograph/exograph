@@ -152,6 +152,16 @@ impl RelationLink {
         }
     }
 
+    /// A relation alias is unique only within its parent table. For example, a
+    /// membership can reach "tenants" directly or through "members$tenants".
+    pub fn path_alias(&self, parent: Option<&str>) -> Option<String> {
+        let alias = self.linked_table_alias.as_ref()?;
+        Some(match parent {
+            Some(parent) => format!("{parent}${alias}"),
+            None => alias.clone(),
+        })
+    }
+
     pub fn with_alias(mut self, alias: String) -> Self {
         self.linked_table_alias = Some(alias);
         self
@@ -306,18 +316,11 @@ impl PhysicalColumnPath {
         new_path.unwrap()
     }
 
-    /// Alias to be used for the last table in the path
-    ///
-    /// Picks the linked_table_alias for the penultimate link in the path
+    /// Use the same sequence of relation aliases as the join tree.
     pub fn alias(&self) -> Option<String> {
-        self.0.iter().fold(None, |acc, link| match link {
-            ColumnPathLink::Relation(RelationLink {
-                linked_table_alias, ..
-            }) => match linked_table_alias {
-                Some(linked_table_alias) => Some(linked_table_alias.clone()),
-                None => acc,
-            },
-            ColumnPathLink::Leaf(_) => acc,
+        self.0.iter().fold(None, |alias, link| match link {
+            ColumnPathLink::Relation(relation) => relation.path_alias(alias.as_deref()),
+            ColumnPathLink::Leaf(_) => alias,
         })
     }
 }

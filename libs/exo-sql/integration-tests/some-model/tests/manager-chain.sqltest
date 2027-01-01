@@ -1,0 +1,9 @@
+# Employees who report to the VP, who in turn reports to the CEO
+[query]
+statement = "select employees.id, employees.name from employees where employees.manager_id.name = 'vp' and employees.manager_id.manager_id.name = 'ceo' order by employees.manager_id.manager_id.name, employees.id"
+
+[expect]
+result = [
+  { id = 3, name = "eng1" },
+  { id = 4, name = "eng2" },
+]
