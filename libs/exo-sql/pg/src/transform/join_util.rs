@@ -11,10 +11,7 @@ use crate::Column;
 use crate::core::{ConcretePredicate, join::LeftJoin, table::Table};
 use exo_sql_core::{Database, TableId};
 use exo_sql_model::selection_level::SelectionLevel;
-use exo_sql_model::{
-    PhysicalColumnPath,
-    column_path::{ColumnPathLink, RelationLink},
-};
+use exo_sql_model::{PhysicalColumnPath, column_path::ColumnPathLink};
 
 use crate::transform::table_dependency::{DependencyLink, TableDependency};
 
@@ -31,72 +28,44 @@ pub fn compute_join(
         dependency: TableDependency,
         selection_level: &SelectionLevel,
         database: &Database,
-        top_level: bool,
+        table_alias: Option<String>,
+        path_alias: Option<&str>,
     ) -> Table {
-        // We don't use the alias for the top level table in predicate, so match the behavior here
-        let init_table = {
-            Table::physical(
-                dependency.table_id,
-                if top_level {
-                    selection_level.self_referencing_table_alias(dependency.table_id, database)
-                } else {
-                    Some(selection_level.alias((dependency.table_id, None), database))
-                },
-            )
-        };
-
+        let table = Table::physical(dependency.table_id, table_alias.clone());
         dependency.dependencies.into_iter().fold(
-            init_table,
+            table,
             |acc, DependencyLink { link, dependency }| {
-                let (join_predicate, linked_table_alias) = match link {
-                    ColumnPathLink::Relation(relation_link) => {
-                        let linked_table_id = relation_link.linked_table_id;
-                        let RelationLink {
-                            column_pairs,
-                            linked_table_alias,
-                            ..
-                        } = relation_link;
+                let ColumnPathLink::Relation(link) = link else {
+                    unreachable!("Unexpected leaf in dependency link")
+                };
 
-                        let new_alias =
-                            selection_level.alias((linked_table_id, linked_table_alias), database);
-
-                        let predicate = column_pairs.iter().fold(
-                            ConcretePredicate::True,
-                            |acc, column_pair| {
-                                ConcretePredicate::and(
-                                    acc,
-                                    ConcretePredicate::Eq(
-                                        Column::physical(column_pair.self_column_id, None),
-                                        Column::physical(
-                                            column_pair.foreign_column_id,
-                                            Some(new_alias.clone()),
-                                        ),
+                // Apply the selection prefix only once, even for nested joins.
+                let child_path = link.path_alias(path_alias);
+                let child_alias =
+                    selection_level.alias((link.linked_table_id, child_path.clone()), database);
+                let join_predicate =
+                    link.column_pairs
+                        .iter()
+                        .fold(ConcretePredicate::True, |acc, pair| {
+                            ConcretePredicate::and(
+                                acc,
+                                ConcretePredicate::Eq(
+                                    Column::physical(pair.self_column_id, table_alias.clone()),
+                                    Column::physical(
+                                        pair.foreign_column_id,
+                                        Some(child_alias.clone()),
                                     ),
-                                )
-                            },
-                        );
-                        (predicate, new_alias)
-                    }
-                    ColumnPathLink::Leaf(_) => {
-                        panic!("Unexpected leaf in dependency link")
-                    }
-                };
-
-                let join_table_query =
-                    from_dependency(dependency, selection_level, database, false);
-
-                let join_table_query = match join_table_query {
-                    Table::Physical { table_id, .. } => {
-                        Table::physical(table_id, Some(linked_table_alias))
-                    }
-                    _ => join_table_query,
-                };
-
-                Table::Join(Box::new(LeftJoin::new(
-                    acc,
-                    join_table_query,
-                    join_predicate,
-                )))
+                                ),
+                            )
+                        });
+                let child = from_dependency(
+                    dependency,
+                    selection_level,
+                    database,
+                    Some(child_alias),
+                    child_path.as_deref(),
+                );
+                Table::Join(Box::new(LeftJoin::new(acc, child, join_predicate)))
             },
         )
     }
@@ -106,7 +75,8 @@ pub fn compute_join(
         dependencies: vec![],
     });
 
-    from_dependency(table_tree, selection_level, database, true)
+    let root_alias = selection_level.self_referencing_table_alias(table_id, database);
+    from_dependency(table_tree, selection_level, database, root_alias, None)
 }
 
 #[cfg(test)]
@@ -210,7 +180,7 @@ mod tests {
 
                 assert_binding!(
                     join.to_sql(&database),
-                    r#""concerts" LEFT JOIN "concert_artists" LEFT JOIN "artists" LEFT JOIN "addresses" ON "artists"."address_id" = "addresses"."id" ON "concert_artists"."artist_id" = "artists"."id" ON "concerts"."id" = "concert_artists"."concert_id" LEFT JOIN "venues" ON "concerts"."venue_id" = "venues"."id""#
+                    r#""concerts" LEFT JOIN "concert_artists" LEFT JOIN "artists" LEFT JOIN "addresses" AS "artists$addresses" ON "artists"."address_id" = "artists$addresses"."id" ON "concert_artists"."artist_id" = "artists"."id" ON "concerts"."id" = "concert_artists"."concert_id" LEFT JOIN "venues" ON "concerts"."venue_id" = "venues"."id""#
                 );
             },
         )
