@@ -9,7 +9,7 @@ INSERT INTO concerts (id, name, venue_id) VALUES
     (2, 'Concert2', 2),
     (3, 'Concert3', 1);
 
-INSERT INTO concert_artists (id, concert_id, artist_id) VALUES
-    (1, 1, 1),
-    (2, 1, 2),
-    (3, 2, 1);
+INSERT INTO concert_artists (concert_id, artist_id) VALUES
+    (1, 1),
+    (1, 2),
+    (2, 1);

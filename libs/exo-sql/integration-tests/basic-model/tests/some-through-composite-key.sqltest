@@ -1,0 +1,8 @@
+# Each concert_artists row refers to one artist even though artist_id is part of its primary key.
+[query]
+statement = "select concerts.id, concerts.name from concerts where exists (select ca.artist_id from concert_artists as ca where ca.concert_id = concerts.id and ca.artist_id.name = 'Artist2')"
+
+[expect]
+result = [
+  { id = 1, name = "Concert1" },
+]

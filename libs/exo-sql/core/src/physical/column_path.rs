@@ -75,16 +75,9 @@ impl ColumnPathLink {
         }
     }
 
-    /// Determines if this link is a one-to-many link.
-    ///
-    /// If the self column is a primary key and the linked column links to a table, then this is a
-    /// one-to-many link. For example, when referring from a venue to concerts, the `venue.id` would
-    /// be the self column and `concert.venue_id` would be the linked column.
     pub fn is_one_to_many(&self, database: &Database) -> bool {
         match self {
-            ColumnPathLink::Relation(RelationLink { column_pairs, .. }) => column_pairs
-                .iter()
-                .any(|pair| pair.self_column_id.get_column(database).is_pk),
+            ColumnPathLink::Relation(link) => link.is_one_to_many(database),
             ColumnPathLink::Leaf(_) => false,
         }
     }
@@ -165,6 +158,21 @@ impl RelationLink {
     pub fn with_alias(mut self, alias: String) -> Self {
         self.linked_table_alias = Some(alias);
         self
+    }
+
+    /// A one-to-many link follows a declared foreign key in reverse. A foreign key
+    /// can itself be part of a composite primary key, so primary keys alone do
+    /// not tell us which way the link goes.
+    pub fn is_one_to_many(&self, database: &Database) -> bool {
+        database.relations.iter().any(|relation| {
+            relation.self_table_id == self.linked_table_id
+                && relation.linked_table_id == self.self_table_id
+                && relation.column_pairs.len() == self.column_pairs.len()
+                && relation
+                    .column_pairs
+                    .iter()
+                    .all(|pair| self.column_pairs.contains(&pair.flipped()))
+        })
     }
 }
 
