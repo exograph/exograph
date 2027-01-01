@@ -108,6 +108,12 @@ Relation segments use the FK column name directly (e.g., `venue_id`, not `venue`
 statement = "select employees.id from employees where exists (select reports.id from employees as reports where reports.manager_id = employees.id)"
 ```
 
+### Reference Evaluator
+
+After checking `[expect]`, the runner evaluates the parsed predicate in memory on the fixture rows. It compares the primary keys of all matching rows with those returned by a second exo-sql query using the same predicate, without ordering, limit, or offset. This catches incorrect matches even when the original query returns only one page or two rows have the same projected values.
+
+The root table needs a primary key, which can span multiple columns. The runner reads every fixture table using the same column decoder it uses for query results.
+
 ### JSON Aggregate Selection
 
 Use `json_object()` or `json_agg()` to select nested related data:

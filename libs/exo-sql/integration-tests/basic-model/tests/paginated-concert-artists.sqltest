@@ -1,0 +1,5 @@
+[query]
+statement = "select ca.artist_id from concert_artists as ca where ca.concert_id = 1 order by ca.artist_id limit 1 offset 1"
+
+[expect]
+result = [{ artist_id = 2 }]

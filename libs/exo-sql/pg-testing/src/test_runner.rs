@@ -5,8 +5,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use exo_sql_model::transformer::SelectTransformer;
-use exo_sql_pg::Postgres;
-use exo_sql_pg::{Database, ExpressionBuilder};
+use exo_sql_pg::{AbstractSelect, Database, ExpressionBuilder, PgExtension, Postgres, Selection};
 use exo_sql_pg_schema::DatabaseSpec;
 use exo_sql_pg_schema::MigrationScopeMatches;
 use exo_sql_pg_schema::WithIssues;
@@ -14,6 +13,7 @@ use regex::Regex;
 use wildmatch::WildMatch;
 
 use crate::assertion::compare_results;
+use crate::evaluation::predicate_check;
 use crate::query_parser;
 use crate::test_file::SqlTestFile;
 
@@ -184,27 +184,32 @@ async fn run_single_test(
         )
         .map_err(|e| anyhow::anyhow!("Parse error: {e}"))?;
 
-        let json_aggregate = matches!(abstract_select.selection, exo_sql_pg::Selection::Json(..));
-
-        let select = Postgres {}.to_select(abstract_select, database);
-        let (sql, params) = select.to_sql(database);
-
-        let params_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            params.iter().map(|p| p.param.as_pg()).collect();
+        let table_id = abstract_select.table_id;
+        let predicate = abstract_select.predicate.clone();
 
         exo_sql_pg_connect::testing::with_init_script(init_script, |client| async move {
-            let rows = client
-                .query(&sql, &params_refs)
-                .await
-                .with_context(|| format!("[{test_name}] Query execution failed\nSQL: {sql}"))?;
-
-            compare_results(
+            check_select(
+                &client,
+                database,
                 test_name,
-                &rows,
+                abstract_select,
                 &test_file.expect.result,
                 &test_file.expect.unordered_paths,
-                json_aggregate,
             )
+            .await?;
+
+            let (key_select, expected_keys) =
+                predicate_check(&client, database, table_id, predicate).await?;
+            check_select(
+                &client,
+                database,
+                test_name,
+                key_select,
+                &expected_keys,
+                &["/".to_string()],
+            )
+            .await
+            .with_context(|| format!("Reference evaluator expected primary keys {expected_keys}"))
         })
         .await
     }
@@ -219,6 +224,28 @@ async fn run_single_test(
         name: test_name.to_string(),
         outcome,
     }
+}
+
+async fn check_select(
+    client: &tokio_postgres::Client,
+    database: &Database,
+    test_name: &str,
+    select: AbstractSelect<PgExtension>,
+    expected: &serde_json::Value,
+    unordered_paths: &[String],
+) -> Result<()> {
+    let json_aggregate = matches!(select.selection, Selection::Json(..));
+    let (sql, params) = Postgres {}.to_select(select, database).to_sql(database);
+    let params_refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        params.iter().map(|p| p.param.as_pg()).collect();
+
+    let rows = client
+        .query(&sql, &params_refs)
+        .await
+        .with_context(|| format!("[{test_name}] Query execution failed\nSQL: {sql}"))?;
+
+    compare_results(test_name, &rows, expected, unordered_paths, json_aggregate)
+        .with_context(|| format!("SQL: {sql}"))
 }
 
 struct FixtureInfo {

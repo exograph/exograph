@@ -1,12 +1,12 @@
-use exo_sql_model::evaluation::{Comparison, EvaluationContext, evaluate};
+use exo_sql_model::evaluation::{EvaluationContext, evaluate};
 use exo_sql_pg::test_database_builder::*;
 use exo_sql_pg::{
-    ColumnId, Database, ManyToOne, PgColumnPath, PgExtension, PgPredicateExtension,
-    RelationColumnPair, SQLParamContainer, SchemaObjectName, TableId, get_mto_relation_for_columns,
+    Database, ManyToOne, RelationColumnPair, SchemaObjectName, get_mto_relation_for_columns,
     get_otm_relation_for_columns,
 };
 use serde_json::{Value, json};
 
+use crate::evaluation::FixtureRows;
 use crate::query_parser::parse_query;
 
 // Evaluate the parsed predicate on each input row without generating or executing SQL.
@@ -18,57 +18,51 @@ struct TestRows {
 impl TestRows {
     fn results(&self, query: &str) -> Vec<Option<bool>> {
         let select = parse_query(query, &[], &self.database).unwrap();
-        self.rows(select.table_id)
+        let tables = self
+            .database
+            .tables()
             .iter()
-            .map(|row| evaluate(&select.predicate, row, self, &self.database))
+            .map(|(id, table)| {
+                (
+                    id,
+                    self.tables[&table.name.name].as_array().unwrap().clone(),
+                )
+            })
+            .collect();
+        let context = FixtureRows {
+            database: &self.database,
+            tables: &tables,
+        };
+        context
+            .rows(select.table_id)
+            .iter()
+            .map(|row| evaluate(&select.predicate, row, &context, &self.database))
             .collect()
     }
 }
 
-impl EvaluationContext<PgExtension> for TestRows {
-    type Row = Value;
-    type Value = Value;
-
-    fn rows(&self, table_id: TableId) -> Vec<Value> {
-        let table = self.database.get_table(table_id);
-        self.tables[&table.name.name].as_array().unwrap().clone()
-    }
-
-    fn column_value(&self, row: &Value, column: ColumnId) -> Option<Value> {
-        let value = row.get(&column.get_column(&self.database).name).unwrap();
-        (!value.is_null()).then(|| value.clone())
-    }
-
-    fn param_value(&self, param: &SQLParamContainer) -> Option<Value> {
-        let param = param.param();
-        let value = param.param.as_any();
-        if let Some(number) = value.downcast_ref::<i32>() {
-            Some(Value::from(*number))
-        } else if let Some(text) = value.downcast_ref::<String>() {
-            Some(Value::from(text.clone()))
-        } else {
-            panic!("Unexpected parameter type: {:?}", param.param_type)
-        }
-    }
-
-    fn bool_value(&self, value: bool) -> Value {
-        Value::Bool(value)
-    }
-
-    fn compare(&self, op: Comparison, lhs: &Value, rhs: &Value) -> Option<bool> {
-        Some(match op {
-            Comparison::Eq => lhs == rhs,
-            Comparison::Neq => lhs != rhs,
-            _ => panic!("Unexpected comparison: {op:?}"),
-        })
-    }
-
-    fn extension(
-        &self,
-        _: &PgPredicateExtension<PgColumnPath>,
-        _: &dyn Fn(&PgColumnPath) -> Option<Value>,
-    ) -> Option<bool> {
-        panic!("Unexpected predicate extension")
+#[test]
+fn test_numeric_comparisons() {
+    let rows = TestRows {
+        database: DatabaseBuilder::new()
+            .table("items", vec![pk("id"), int("score")])
+            .build(),
+        tables: json!({"items": [
+            {"id": 9007199254740992_i64, "score": 0},
+            {"id": 9007199254740993_i64, "score": 1}
+        ]}),
+    };
+    for (condition, expected) in [
+        ("id = 9007199254740993", [Some(false), Some(true)]),
+        ("id < 9007199254740993", [Some(true), Some(false)]),
+        ("score = -0.0", [Some(true), Some(false)]),
+        ("score >= 1.0", [Some(false), Some(true)]),
+    ] {
+        assert_eq!(
+            rows.results(&format!("select id from items where {condition}")),
+            expected,
+            "{condition}"
+        );
     }
 }
 
