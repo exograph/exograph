@@ -1,6 +1,8 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio_postgres::Row;
+use tokio_postgres::types::{FromSql, Type};
+use uuid::Uuid;
 
 /// Compare actual query results against expected values.
 ///
@@ -21,7 +23,13 @@ pub(crate) fn compare_results(
         serde_json::from_str(&json_text)
             .map_err(|e| anyhow::anyhow!("[{test_name}] Failed to parse JSON result: {e}"))?
     } else {
-        Value::Array(actual_rows.iter().map(row_to_json).collect())
+        Value::Array(
+            actual_rows
+                .iter()
+                .map(row_to_json)
+                .collect::<Result<_>>()
+                .with_context(|| format!("[{test_name}] Failed to decode query results"))?,
+        )
     };
     compare_values(test_name, &[], &actual, expected, unordered_paths)
 }
@@ -151,51 +159,30 @@ fn format_path(path: &[String]) -> String {
     }
 }
 
-fn row_to_json(row: &Row) -> Value {
+fn row_to_json(row: &Row) -> Result<Value> {
     let mut map = serde_json::Map::new();
     for (i, column) in row.columns().iter().enumerate() {
         let name = column.name().to_string();
-        let value = parse_column(row, i, column.type_());
+        let value = parse_column(row, i, column.type_())
+            .with_context(|| format!("Failed to decode column {name} ({})", column.type_()))?;
         map.insert(name, value);
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
-fn parse_column(row: &Row, index: usize, pg_type: &tokio_postgres::types::Type) -> Value {
-    use tokio_postgres::types::Type;
-
-    fn convert<T>(opt: Option<T>, f: impl FnOnce(T) -> Value) -> Value {
-        match opt {
-            Some(v) => f(v),
-            None => Value::Null,
-        }
-    }
-
-    match *pg_type {
-        Type::INT2 => convert(row.get::<_, Option<i16>>(index), |v| {
-            Value::Number((v as i64).into())
-        }),
-        Type::INT4 => convert(row.get::<_, Option<i32>>(index), |v| {
-            Value::Number((v as i64).into())
-        }),
-        Type::INT8 => convert(row.get::<_, Option<i64>>(index), |v| {
-            Value::Number(v.into())
-        }),
-        Type::TEXT | Type::VARCHAR => convert(row.get::<_, Option<String>>(index), Value::String),
-        Type::BOOL => convert(row.get::<_, Option<bool>>(index), Value::Bool),
-        Type::FLOAT4 => convert(row.get::<_, Option<f32>>(index), |v| {
-            serde_json::Number::from_f64(v as f64)
-                .map(Value::Number)
-                .unwrap_or(Value::Null)
-        }),
-        Type::FLOAT8 => convert(row.get::<_, Option<f64>>(index), |v| {
-            serde_json::Number::from_f64(v)
-                .map(Value::Number)
-                .unwrap_or(Value::Null)
-        }),
-        _ => convert(
-            row.try_get::<_, Option<String>>(index).ok().flatten(),
-            Value::String,
-        ),
-    }
+fn parse_column(row: &Row, index: usize, pg_type: &Type) -> Result<Value> {
+    Ok(match *pg_type {
+        Type::INT2 => row.try_get::<_, Option<i16>>(index)?.into(),
+        Type::INT4 => row.try_get::<_, Option<i32>>(index)?.into(),
+        Type::INT8 => row.try_get::<_, Option<i64>>(index)?.into(),
+        Type::BOOL => row.try_get::<_, Option<bool>>(index)?.into(),
+        Type::FLOAT4 => row.try_get::<_, Option<f32>>(index)?.into(),
+        Type::FLOAT8 => row.try_get::<_, Option<f64>>(index)?.into(),
+        Type::UUID => row
+            .try_get::<_, Option<Uuid>>(index)?
+            .map(|id| id.to_string())
+            .into(),
+        _ if String::accepts(pg_type) => row.try_get::<_, Option<String>>(index)?.into(),
+        _ => bail!("Unsupported PostgreSQL type {pg_type}"),
+    })
 }
