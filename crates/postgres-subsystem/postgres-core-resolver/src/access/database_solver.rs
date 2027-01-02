@@ -38,9 +38,49 @@ use crate::cast;
 use super::access_op::AbstractPredicateWrapper;
 
 #[derive(Debug)]
-pub enum SolvedPrimitiveExpression {
+enum SolvedPrimitiveExpression<'a> {
     Common(Option<Val>),
-    Column(PhysicalColumnPath),
+    /// A physical path and the number of scopes outward to its starting row.
+    Column(&'a PhysicalColumnPath, usize),
+}
+
+/// Resolves each column in a database access rule relative to the row it belongs to.
+///
+/// Consider `self.replies.some(r => r.authorId == self.authorId)`. Both operands
+/// refer to `comments.author_id`, but the rule compares the author of a reply
+/// with the author of the original comment. With `scopes = &[Some("r")]`,
+/// `r.authorId` starts at the current reply ([`ColumnPath::Physical`]) and
+/// `self.authorId` starts one row out ([`ColumnPath::Outer`] at depth 1).
+/// Keeping the rows distinct prevents the comparison from simplifying to `true`.
+pub struct DatabaseAccessSolver<'a> {
+    pub subsystem: &'a PostgresCoreSubsystem,
+    /// Rows nested inside the implicit root `self`, outermost first.
+    /// `Some(name)` binds a parameter. `None` represents an unnamed intermediate
+    /// row in a relation path. Both count toward the depth of enclosing rows.
+    pub scopes: &'a [Option<&'a str>],
+}
+
+impl DatabaseAccessSolver<'_> {
+    /// Depth zero denotes the current row. Named parameters resolve to their
+    /// innermost binding, while `self` (no parameter) always denotes the root.
+    fn column_depth(&self, parameter: Option<&str>) -> Result<usize, AccessSolverError> {
+        // Flattened paths start at the root even when they carry a parameter name.
+        if self.scopes.is_empty() {
+            return Ok(0);
+        }
+
+        match parameter {
+            None => Ok(self.scopes.len()),
+            Some(name) => self
+                .scopes
+                .iter()
+                .rev()
+                .position(|binding| *binding == Some(name))
+                .ok_or_else(|| {
+                    AccessSolverError::Generic(format!("Unbound access parameter '{name}'").into())
+                }),
+        }
+    }
 }
 
 #[async_trait]
@@ -50,22 +90,43 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
     async fn solve_relational_op(
         &self,
         request_context: &RequestContext<'a>,
+        input_value: Option<&AccessInput<'a>>,
+        op: &AccessRelationalOp<DatabaseAccessPrimitiveExpression>,
+    ) -> Result<AccessSolution<AbstractPredicateWrapper>, AccessSolverError> {
+        DatabaseAccessSolver {
+            subsystem: self,
+            scopes: &[],
+        }
+        .solve_relational_op(request_context, input_value, op)
+        .await
+    }
+}
+
+#[async_trait]
+impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWrapper>
+    for DatabaseAccessSolver<'_>
+{
+    async fn solve_relational_op(
+        &self,
+        request_context: &RequestContext<'a>,
         _input_value: Option<&AccessInput<'a>>,
         op: &AccessRelationalOp<DatabaseAccessPrimitiveExpression>,
     ) -> Result<AccessSolution<AbstractPredicateWrapper>, AccessSolverError> {
         async fn reduce_primitive_expression<'a>(
-            solver: &PostgresCoreSubsystem,
+            solver: &DatabaseAccessSolver<'_>,
             request_context: &'a RequestContext<'a>,
             expr: &'a DatabaseAccessPrimitiveExpression,
-        ) -> Result<AccessSolution<SolvedPrimitiveExpression>, AccessSolverError> {
+        ) -> Result<AccessSolution<SolvedPrimitiveExpression<'a>>, AccessSolverError> {
             Ok(match expr {
                 DatabaseAccessPrimitiveExpression::Common(expr) => {
                     let primitive_expr =
-                        reduce_common_primitive_expression(solver, request_context, expr).await?;
+                        reduce_common_primitive_expression(solver.subsystem, request_context, expr)
+                            .await?;
                     AccessSolution::Solved(SolvedPrimitiveExpression::Common(primitive_expr))
                 }
-                DatabaseAccessPrimitiveExpression::Column(column_path, _) => {
-                    AccessSolution::Solved(SolvedPrimitiveExpression::Column(column_path.clone()))
+                DatabaseAccessPrimitiveExpression::Column(column_path, parameter) => {
+                    let depth = solver.column_depth(parameter.as_deref())?;
+                    AccessSolution::Solved(SolvedPrimitiveExpression::Column(column_path, depth))
                 }
                 DatabaseAccessPrimitiveExpression::Function(_, _) => {
                     // TODO: Fix this through better types
@@ -100,11 +161,11 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
                 }),
 
                 (
-                    SolvedPrimitiveExpression::Column(left_col),
-                    SolvedPrimitiveExpression::Column(right_col),
+                    SolvedPrimitiveExpression::Column(left_col, left_depth),
+                    SolvedPrimitiveExpression::Column(right_col, right_depth),
                 ) => Ok(AccessSolution::Solved(column_predicate(
-                    to_column_path(&left_col),
-                    to_column_path(&right_col),
+                    scoped_column_path(left_col, left_depth),
+                    scoped_column_path(right_col, right_depth),
                 ))),
 
                 (
@@ -120,9 +181,9 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
                 // different from `18 > age`.
                 (
                     SolvedPrimitiveExpression::Common(Some(value)),
-                    SolvedPrimitiveExpression::Column(column),
+                    SolvedPrimitiveExpression::Column(column, depth),
                 ) => {
-                    let physical_column = column.leaf_column().get_column(&self.database);
+                    let physical_column = column.leaf_column().get_column(&self.subsystem.database);
 
                     Ok(AccessSolution::Solved(column_predicate(
                         cast::literal_column_path(&value, &*physical_column.typ, op.needs_unnest())
@@ -131,15 +192,15 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
                                     format!("Failed to cast literal: '{value:?}': {e}").into(),
                                 )
                             })?,
-                        to_column_path(&column),
+                        scoped_column_path(column, depth),
                     )))
                 }
 
                 (
-                    SolvedPrimitiveExpression::Column(column),
+                    SolvedPrimitiveExpression::Column(column, depth),
                     SolvedPrimitiveExpression::Common(Some(value)),
                 ) => {
-                    let physical_column = column.leaf_column().get_column(&self.database);
+                    let physical_column = column.leaf_column().get_column(&self.subsystem.database);
 
                     let literal_column_path =
                         cast::literal_column_path(&value, &*physical_column.typ, op.needs_unnest())
@@ -150,7 +211,7 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
                             })?;
 
                     Ok(AccessSolution::Solved(column_predicate(
-                        to_column_path(&column),
+                        scoped_column_path(column, depth),
                         literal_column_path,
                     )))
                 }
@@ -201,6 +262,17 @@ impl<'a> AccessSolver<'a, DatabaseAccessPrimitiveExpression, AbstractPredicateWr
         }?;
 
         Ok(access_predicate.map(AbstractPredicateWrapper))
+    }
+}
+
+fn scoped_column_path(path: &PhysicalColumnPath, depth: usize) -> PgColumnPath {
+    if depth == 0 {
+        to_column_path(path)
+    } else {
+        ColumnPath::Outer {
+            depth,
+            path: path.clone(),
+        }
     }
 }
 
