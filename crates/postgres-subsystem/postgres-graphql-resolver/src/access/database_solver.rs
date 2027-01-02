@@ -27,7 +27,7 @@ mod tests {
     use crate::access::test_util::{TestRouter, context_selection, test_request_context};
 
     use core_resolver::access_solver::AccessSolver;
-    use postgres_core_resolver::access::database_solver::to_column_path;
+    use postgres_core_resolver::access::database_solver::{DatabaseAccessSolver, to_column_path};
 
     struct TestSystem {
         system: PostgresGraphQLSubsystem,
@@ -178,6 +178,118 @@ mod tests {
             .unwrap()
             .map(|p| p.0)
             .resolve()
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    async fn same_column_on_different_rows() {
+        let test_system = test_system().await;
+        let env = &MapEnvironment::from(HashMap::new());
+        let context = test_request_context(json!({}), test_system.test_system_router.as_ref(), env);
+        let owner_id = |parameter: Option<&str>| {
+            Box::new(DatabaseAccessPrimitiveExpression::Column(
+                test_system.owner_id_column_path.clone(),
+                parameter.map(str::to_owned),
+            ))
+        };
+
+        // Comparing a.owner_id with self.owner_id must not simplify to true.
+        for (scopes, other, depth) in [
+            (&[Some("a")][..], None, 1),
+            (&[Some("b"), Some("a")], Some("b"), 1),
+            (&[Some("b"), Some("a")], None, 2),
+            (&[None, Some("a")], None, 2),
+            (&[Some("b"), None, Some("a")], Some("b"), 2),
+            (&[Some("a"), Some("a")], None, 2),
+        ] {
+            let solver = DatabaseAccessSolver {
+                subsystem: &test_system.system.core_subsystem,
+                scopes,
+            };
+            let expr = AccessPredicateExpression::RelationalOp(AccessRelationalOp::Eq(
+                owner_id(Some("a")),
+                owner_id(other),
+            ));
+            let predicate = solver.solve(&context, None, &expr).await.unwrap().resolve();
+            assert_eq!(
+                predicate.0,
+                AbstractPredicate::Eq(
+                    test_system.owner_id_column(),
+                    ColumnPath::Outer {
+                        depth,
+                        path: test_system.owner_id_column_path.clone(),
+                    },
+                ),
+                "scopes: {scopes:?}, other: {other:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    async fn outer_column_with_literal() {
+        let test_system = test_system().await;
+        let env = &MapEnvironment::from(HashMap::new());
+        let context = test_request_context(json!({}), test_system.test_system_router.as_ref(), env);
+        let solver = DatabaseAccessSolver {
+            subsystem: &test_system.system.core_subsystem,
+            scopes: &[Some("a")],
+        };
+        let column = Box::new(DatabaseAccessPrimitiveExpression::Column(
+            test_system.owner_id_column_path.clone(),
+            None,
+        ));
+        let literal = Box::new(DatabaseAccessPrimitiveExpression::Common(
+            CommonAccessPrimitiveExpression::NumberLiteral("42".into()),
+        ));
+        let outer = ColumnPath::Outer {
+            depth: 1,
+            path: test_system.owner_id_column_path.clone(),
+        };
+        let param = ColumnPath::Param(SQLParamContainer::i64(42));
+        for (left, right, expected) in [
+            (
+                column.clone(),
+                literal.clone(),
+                AbstractPredicate::Lt(outer.clone(), param.clone()),
+            ),
+            (literal, column, AbstractPredicate::Lt(param, outer)),
+        ] {
+            let expr = AccessPredicateExpression::RelationalOp(AccessRelationalOp::Lt(left, right));
+            let predicate = solver.solve(&context, None, &expr).await.unwrap().resolve();
+            assert_eq!(predicate.0, expected);
+        }
+    }
+
+    #[cfg_attr(not(target_family = "wasm"), tokio::test)]
+    #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+    async fn parameter_without_a_binding() {
+        let test_system = test_system().await;
+        let env = &MapEnvironment::from(HashMap::new());
+        let context = test_request_context(json!({}), test_system.test_system_router.as_ref(), env);
+        let expr = AccessPredicateExpression::RelationalOp(AccessRelationalOp::Eq(
+            Box::new(DatabaseAccessPrimitiveExpression::Column(
+                test_system.published_column_path.clone(),
+                Some("a".into()),
+            )),
+            Box::new(DatabaseAccessPrimitiveExpression::Common(
+                CommonAccessPrimitiveExpression::BooleanLiteral(true),
+            )),
+        ));
+
+        // The builder retains the parameter name on paths flattened into the root row.
+        assert_eq!(
+            solve_access(&expr, &context, &test_system.system).await,
+            AbstractPredicate::Eq(
+                test_system.published_column(),
+                ColumnPath::Param(SQLParamContainer::bool(true))
+            )
+        );
+        let solver = DatabaseAccessSolver {
+            subsystem: &test_system.system.core_subsystem,
+            scopes: &[Some("b")],
+        };
+        assert!(solver.solve(&context, None, &expr).await.is_err());
     }
 
     type CompareFn = fn(PgColumnPath, PgColumnPath) -> PgAbstractPredicate;
